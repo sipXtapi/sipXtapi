@@ -25,6 +25,7 @@
 #include <utl/UtlDList.h>
 #include <utl/UtlDListIterator.h>
 #include <utl/UtlHashBagIterator.h>
+#include <utl/UtlRscTrace.h>
 #include <mp/MpOutputDeviceManager.h>
 #include <mp/MpOutputDeviceDriver.h>
 #include <mp/MpAudioOutputConnection.h>
@@ -143,7 +144,22 @@ MpOutputDeviceDriver* MpOutputDeviceManager::removeDevice(MpOutputDeviceHandle d
          deviceIdInt = NULL;
       }
 
-      delete connection;
+      if (deviceDriver->lastDisableEscaped())
+      {
+         // A push stuck in the escaped driver may still return into
+         // readyForDataCallback, which uses this connection.
+         char what[256];
+         snprintf(what, sizeof(what), "output connection for '%s'",
+                  deviceDriver->getDeviceName().data());
+         UtlRscCount::quarantine(what, 1, (long)sizeof(MpAudioOutputConnection),
+            "removeDevice: its driver's disable escaped; a stuck push may "
+            "still use it",
+            false);
+      }
+      else
+      {
+         delete connection;
+      }
       connection = NULL;
    }
 
@@ -197,12 +213,19 @@ int MpOutputDeviceManager::removeAllDevices()
             {
                 if (deviceDriver->lastDisableEscaped())
                 {
-                    OsSysLog::add(FAC_MP, PRI_CRIT,
-                        "MpOutputDeviceManager::removeAllDevices retiring "
-                        "driver '%s' instead of deleting: its disable "
-                        "escaped teardown and a stuck thread may still "
-                        "reference it",
-                        deviceDriver->getDeviceName().data());
+                    // Nothing it registered may call back into this
+                    // manager once the manager is gone.
+                    deviceDriver->prepareForRetire();
+
+                    char what[256];
+                    snprintf(what, sizeof(what),
+                             "output driver '%s' (retired)",
+                             deviceDriver->getDeviceName().data());
+                    UtlRscCount::quarantine(what, 1, 0,
+                        "removeAllDevices: its disable escaped teardown and "
+                        "a stuck thread may still reference it; object size "
+                        "not known here",
+                        true);
 
                     if (spRetiredDrivers == NULL)
                     {

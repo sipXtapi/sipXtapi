@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "os/OsNameDb.h"
+#include "os/OsSysLog.h"
 #include "utl/UtlSList.h"
 #include "utl/UtlSListIterator.h"
 #include "utl/UtlString.h"
@@ -54,7 +55,9 @@ static const char* const sRscTypeNames[UtlRscCount::NUM_TYPES] =
    "OsMutex",
    "OsRWMutex",
    "OsTimer",
-   "OsTask"
+   "OsTask",
+   "QuarObj",     // QUARANTINED_OBJECTS
+   "QuarKB"       // QUARANTINED_KB
 };
 
 static inline bool rscValid(UtlRscCount::RscType type)
@@ -91,6 +94,27 @@ void UtlRscCount::taskTerminated()
 long UtlRscCount::tasksTerminated()
 {
    return rscRead(&sRscTasksTerminated);
+}
+
+void UtlRscCount::quarantine(const char* what, long objects, long bytes,
+                             const char* reason, bool critical)
+{
+   if (objects < 0)
+   {
+      objects = 0;
+   }
+   if (bytes < 0)
+   {
+      bytes = 0;
+   }
+   rscAdd(&sRscLive[QUARANTINED_OBJECTS], objects);
+   // Round each quarantine up to whole KB so small ones still show.
+   rscAdd(&sRscLive[QUARANTINED_KB], (bytes + 1023) / 1024);
+   OsSysLog::add(FAC_KERNEL, critical ? PRI_CRIT : PRI_WARNING,
+                 "QUARANTINE %s: %ld objects, %ld bytes; reason: %s; "
+                 "process totals %ld objects, %ld KB",
+                 what ? what : "?", objects, bytes, reason ? reason : "?",
+                 live(QUARANTINED_OBJECTS), live(QUARANTINED_KB));
 }
 
 const char* UtlRscCount::typeName(RscType type)
@@ -191,7 +215,7 @@ void UtlRscSnapshot::take()
 long UtlRscSnapshot::totalDelta(const UtlRscSnapshot& before) const
 {
    long total = 0;
-   for (int t = 0; t < UtlRscCount::NUM_TYPES; t++)
+   for (int t = 0; t < UtlRscCount::QUARANTINED_OBJECTS; t++)
    {
       total += mLive[t] - before.mLive[t];
    }

@@ -59,7 +59,12 @@ public:
       OSRWMUTEX = 7,
       OSTIMER   = 8,
       OSTASK    = 9,
-      NUM_TYPES = 10
+      // Not live counts: running totals of what has been quarantined
+      // (held back from being freed because something may still use it;
+      // see quarantine()). They only grow.
+      QUARANTINED_OBJECTS = 10,
+      QUARANTINED_KB      = 11,
+      NUM_TYPES = 12
    };
 
    /// Count one object of this type created.
@@ -79,6 +84,16 @@ public:
 
    /// Short name of a type, e.g. "OsBSem"; NULL for an uncounted type.
    static const char* typeName(RscType type);
+
+   /// Record that something is being held back from being freed because
+   /// Windows, a stuck thread or a callback may still use it (an
+   /// intentional, bounded leak). Logs one line
+   ///   QUARANTINE <what>: <objects> objects, <bytes> bytes; reason: <reason>;
+   ///   process totals <N> objects, <M> KB
+   /// at CRIT when critical is true, otherwise WARNING, and adds to the
+   /// QUARANTINED_OBJECTS and QUARANTINED_KB totals that snapshots report.
+   static void quarantine(const char* what, long objects, long bytes,
+                          const char* reason, bool critical);
 };
 
 /// The counts one module holds (see UtlRscSnapshot::setSource).
@@ -146,7 +161,8 @@ public:
    void formatDelta(const UtlRscSnapshot& before, const char* label,
                     UtlString& line, int perOp = 0, int maxNames = 8) const;
 
-   /// Sum of the deltas of all counted types (not process numbers).
+   /// Sum of the deltas of the live object counts (not the quarantine
+   /// totals, not process numbers).
    long totalDelta(const UtlRscSnapshot& before) const;
 
 private:

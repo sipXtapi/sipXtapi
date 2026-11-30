@@ -50,6 +50,7 @@ class UtlRscTraceTest : public SIPX_UNIT_BASE_CLASS
    CPPUNIT_TEST(testSnapshotDeltaAndNames);
    CPPUNIT_TEST(testProcessStats);
    CPPUNIT_TEST(testForcedTerminateCounted);
+   CPPUNIT_TEST(testQuarantineTotals);
    CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -163,6 +164,35 @@ public:
       CPPUNIT_ASSERT(stats.threads >= 1);
       CPPUNIT_ASSERT(stats.handles >= 1);
       CPPUNIT_ASSERT(stats.privateKB > 0);
+   }
+
+   // A quarantine adds to the running totals, rounds bytes up to whole KB,
+   // shows in a snapshot diff and does not count as a live-object leak.
+   void testQuarantineTotals()
+   {
+      UtlRscSnapshot before;
+      UtlRscCount::quarantine("unit test object", 3, 1500, "test", false);
+      UtlRscSnapshot after;
+
+      CPPUNIT_ASSERT_EQUAL(before.live(UtlRscCount::QUARANTINED_OBJECTS) + 3,
+                           after.live(UtlRscCount::QUARANTINED_OBJECTS));
+      CPPUNIT_ASSERT_EQUAL(before.live(UtlRscCount::QUARANTINED_KB) + 2,
+                           after.live(UtlRscCount::QUARANTINED_KB));
+      // totalDelta sums only live object counts: logging the quarantine
+      // may create objects of its own, but the 3 quarantined objects and
+      // 2 KB must not appear in it.
+      long liveSum = 0;
+      for (int t = 0; t < UtlRscCount::QUARANTINED_OBJECTS; t++)
+      {
+         liveSum += after.live((UtlRscCount::RscType)t)
+                    - before.live((UtlRscCount::RscType)t);
+      }
+      CPPUNIT_ASSERT_EQUAL(liveSum, after.totalDelta(before));
+
+      UtlString line;
+      after.formatDelta(before, "quarantine", line);
+      CPPUNIT_ASSERT_MESSAGE(line.data(), line.index(" QuarObj +3") != UTL_NOT_FOUND);
+      CPPUNIT_ASSERT_MESSAGE(line.data(), line.index(" QuarKB +2") != UTL_NOT_FOUND);
    }
 
    // A task that cannot exit is force-terminated by deleteForce, and that

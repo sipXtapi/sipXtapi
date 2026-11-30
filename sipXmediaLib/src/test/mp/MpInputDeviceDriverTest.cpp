@@ -245,6 +245,7 @@ class MpInputDeviceDriverTest : public SIPX_UNIT_BASE_CLASS
    CPPUNIT_TEST(testNonexistentInputDevice);
    CPPUNIT_TEST(testReEnableInputDevice);
    CPPUNIT_TEST(testRscEnableDisable);
+   CPPUNIT_TEST(testRscConstructDestroy);
    CPPUNIT_TEST(testInputDriverWithEmptyName);
    CPPUNIT_TEST(testDoubleEnableInputDevice);
    CPPUNIT_TEST(testDoubleDisableInputDevice);
@@ -609,6 +610,45 @@ public:
 #  endif
    }
 
+   // Resource accounting: construct and destroy input drivers (each has
+   // a device watcher, a COM device enumerator and a worker thread) at
+   // two sizes. Before the enumerator release every driver left its
+   // COM device enumerator behind; this
+   // reports what remains. Report only.
+   void testRscConstructDestroy()
+   {
+#  ifdef WIN32
+      MpInputDeviceManager inDevMgr(MIDDT_SAMPLES_PER_FRAME,
+                                    mSamplesPerSecond,
+                                    mNumBufferedFrames,
+                                    *mpBufPool);
+      UtlString name = MpidWinMM::getDefaultDeviceName();
+
+      // Warm-up; also tells us whether there is a device at all.
+      MpidWinMM* pDriver = new MpidWinMM(name, inDevMgr);
+      if (!pDriver->isDeviceValid())
+      {
+         delete pDriver;
+         SIPX_TEST_SKIP("no valid input audio device available");
+      }
+      delete pDriver;
+
+      const int sizes[] = {10, 20};
+      for (int s = 0; s < 2; s++)
+      {
+         RscBracket bracket("input driver construct/destroy");
+         for (int i = 0; i < sizes[s]; i++)
+         {
+            pDriver = new MpidWinMM(name, inDevMgr);
+            delete pDriver;
+         }
+         bracket.report(sizes[s], 200);
+      }
+#  else
+      SIPX_TEST_SKIP("MpidWinMM is Windows-only");
+#  endif
+   }
+
    void testInputDriverWithEmptyName()
    {
 #  ifdef WIN32
@@ -837,11 +877,20 @@ void testIsDeviceHardwareDetached()
 
       // removeAllDevices must retire the escaped driver, not delete it.
       // The object staying readable afterwards is the assertion.
+      long quarBefore = UtlRscCount::live(UtlRscCount::QUARANTINED_OBJECTS);
       inDevMgr.removeAllDevices();
       CPPUNIT_ASSERT_MESSAGE(
          "Escaped driver must survive removeAllDevices (retired, not "
          "deleted).",
          pDriver->lastDisableEscaped() == TRUE);
+      // Its device watcher holds the manager, which this test is
+      // about to destroy; the retire must have unregistered it.
+      CPPUNIT_ASSERT_MESSAGE(
+         "Retire must unregister the device watcher.",
+         pDriver->mWinAudioDeviceChangeCallback == NULL);
+      // Logged and counted: the watcher and the driver.
+      CPPUNIT_ASSERT_EQUAL(quarBefore + 2,
+         UtlRscCount::live(UtlRscCount::QUARANTINED_OBJECTS));
 
       // pDriver intentionally NOT deleted: it is on the process-lifetime
       // retire list. One object leaked per run of this test, by design.
@@ -905,6 +954,7 @@ void testIsDeviceHardwareDetached()
       InterlockedExchange(&pDriver->mWorkerStop, 0);
       InterlockedExchange(&pDriver->mWorkerInWaveCall, 1);
 
+      long quarBefore = UtlRscCount::live(UtlRscCount::QUARANTINED_OBJECTS);
       DWORD t0 = GetTickCount();
       OsStatus disableStat = inDevMgr.disableDevice(iDrvHnd);
       DWORD elapsed = GetTickCount() - t0;
@@ -941,6 +991,14 @@ void testIsDeviceHardwareDetached()
          "Escaped driver must survive removeAllDevices (retired, not "
          "deleted).",
          pDriver->lastDisableEscaped() == TRUE);
+      CPPUNIT_ASSERT_MESSAGE(
+         "Retire must unregister the device watcher.",
+         pDriver->mWinAudioDeviceChangeCallback == NULL);
+      // Logged and counted: at the escape, every wave buffer plus the
+      // header array (the handle was never closed); at the retire, the
+      // watcher and the driver.
+      CPPUNIT_ASSERT_EQUAL(quarBefore + (long)pDriver->mNumInBuffers + 1 + 2,
+         UtlRscCount::live(UtlRscCount::QUARANTINED_OBJECTS));
 
       // pDriver and its worker thread intentionally leaked: retired,
       // process-lifetime, by design.

@@ -143,6 +143,9 @@ public:
      /// @brief TRUE if the most recent disable took the fire-escape path.
    virtual UtlBoolean lastDisableEscaped() const { return mLastDisableEscaped; }
 
+     /// @brief Unregister the device watcher; called by the manager on retire.
+   virtual void prepareForRetire();
+
 //@}
 
 /* //////////////////////////// PROTECTED ///////////////////////////////// */
@@ -250,7 +253,9 @@ private:
                                 ///< manager calls. Set by disableDevice
                                 ///< before the join; cleared by enableDevice.
     volatile LONG mWorkerInWaveCall; ///< 1 while the worker is inside
-                                ///< waveInAddBuffer. disableDevice waits
+                                ///< waveInAddBuffer (or its failure
+                                ///< close); raised before the worker
+                                ///< checks mWorkerStop. disableDevice waits
                                 ///< on this, not the thread handle: the
                                 ///< worker is constructor-lifetime and
                                 ///< must not exit per-disable.
@@ -272,6 +277,11 @@ private:
     volatile LONG mFramesPushed;///< Frames pushed this session (worker).
     volatile LONG mStaleDiscarded;///< Queued entries dropped as stale or
                                 ///< post-stop this session (worker).
+    volatile LONG mWaveMemoryInWindows; ///< 1 from a successful waveInOpen
+                                ///< until a successful waveInClose: Windows
+                                ///< may hold the current headers and
+                                ///< buffers, so they must not be freed or
+                                ///< reused. Same rule as MpodWinMM.
     IMMNotificationClient* mWinAudioDeviceChangeCallback; ///< Callback interface for audio
                               ///< device state changes.
     IMMDeviceEnumerator* mDeviceEnumeratorPtr;
@@ -283,6 +293,20 @@ private:
       /// (initial resolution) and at the top of every enableDevice
       /// (renumber recovery).
     int resolveDeviceIdByName();
+
+      /// @brief waveInClose and drop mDevHandle. Clears mWaveMemoryInWindows
+      /// only if the close succeeded. Returns TRUE if Windows holds none of
+      /// the current wave memory afterwards.
+    UtlBoolean closeWaveHandle(const char* where);
+
+      /// @brief Free the wave buffers or, if Windows may still own them
+      /// (mWaveMemoryInWindows), quarantine the buffers and the header
+      /// array and continue on a fresh header array.
+    void releaseWaveMemory(const char* where, UtlBoolean critical);
+
+      /// @brief Undo an enableDevice that failed after waveInOpen succeeded.
+      /// @param nPrepared - headers 0..nPrepared-1 were prepared.
+    void releaseFailedEnable(unsigned nPrepared, const char* where);
 
       /// @brief Copy constructor (not implemented for this class)
     MpidWinMM(const MpInputDeviceDriver& rMpInputDeviceDriver);

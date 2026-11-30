@@ -170,6 +170,9 @@ public:
      /// @brief TRUE if the most recent disable took the fire-escape path.
    virtual UtlBoolean lastDisableEscaped() const { return mLastDisableEscaped; }
 
+     /// @brief Unregister the device watcher; called by the manager on retire.
+   virtual void prepareForRetire();
+
 //@}
 
 /* //////////////////////////// PROTECTED ///////////////////////////////// */
@@ -324,6 +327,15 @@ private:
      */
 
    OsStatus resetDevice();
+
+     /// @brief waveOutClose and drop mDevHandle. Clears mWaveMemoryInWindows
+     /// only if the close succeeded. Returns TRUE if Windows holds none of
+     /// the current wave memory afterwards.
+   UtlBoolean closeWaveHandle(const char* where);
+
+     /// @brief Undo an enableDevice that failed after waveOutOpen succeeded,
+     /// using disableDevice, which tears down whatever enable reached.
+   void releaseFailedEnable(const char* where);
 
    /// @brief Walk WinMM enumeration and return the current device
    /// index for a device whose name matches mName, or -1 if no

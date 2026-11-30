@@ -113,6 +113,7 @@ class MpOutputDeviceDriverTest : public SIPX_UNIT_BASE_CLASS
    CPPUNIT_TEST(testEnableDisable);
    CPPUNIT_TEST(testEnableDisableFast);
    CPPUNIT_TEST(testRscEnableDisable);
+   CPPUNIT_TEST(testRscConstructDestroy);
    CPPUNIT_TEST(testTickerNotification);
    CPPUNIT_TEST(testEnableAfterSwitchToMMTimer);
    CPPUNIT_TEST(testMultipleEnableDisableCyclesAfterFallback);
@@ -255,6 +256,39 @@ public:
          }
          bracket.report(sizes[s], 200);
       }
+   }
+
+   // Resource accounting: construct and destroy output drivers (each has
+   // a device watcher, a COM device enumerator and a callback thread) at
+   // two sizes. Before the enumerator release every driver left its
+   // COM device enumerator behind; this
+   // reports what remains. Report only.
+   void testRscConstructDestroy()
+   {
+#  ifdef WIN32
+      // Warm-up; also tells us whether there is a device at all.
+      OUTPUT_DRIVER* pDriver = new OUTPUT_DRIVER(OUTPUT_DRIVER_CONSTRUCTOR_PARAMS);
+      if (!pDriver->isDeviceValid())
+      {
+         delete pDriver;
+         SIPX_TEST_SKIP("no valid output audio device available");
+      }
+      delete pDriver;
+
+      const int sizes[] = {10, 20};
+      for (int s = 0; s < 2; s++)
+      {
+         RscBracket bracket("output driver construct/destroy");
+         for (int i = 0; i < sizes[s]; i++)
+         {
+            pDriver = new OUTPUT_DRIVER(OUTPUT_DRIVER_CONSTRUCTOR_PARAMS);
+            delete pDriver;
+         }
+         bracket.report(sizes[s], 200);
+      }
+#  else
+      SIPX_TEST_SKIP("MpodWinMM is Windows-only");
+#  endif
    }
 
    void testTickerNotification()

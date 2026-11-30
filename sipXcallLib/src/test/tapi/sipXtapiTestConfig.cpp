@@ -19,6 +19,8 @@
 #include "EventValidator.h"
 #include "callbacks.h"
 #include <sipxunit/RscBracket.h>
+#include <stdlib.h>
+#include <string.h>
 
 extern EventRecorder g_recorder ;
 bool g_bCallbackCalled = false;
@@ -901,34 +903,47 @@ void sipXtapiTestSuite::testRscCallSetupHangup()
 // semaphores and mutexes), about 7 per call. SipUserAgent garbage
 // collection deletes clients idle for 40 s or more, but it runs only while
 // the user agent is handling messages, at most every 40 s. This test makes
-// 10 calls and reports, then keeps SIP traffic going for about 60 s (one
+// 10 calls and reports, then keeps SIP traffic going for about 120 s (one
 // call every 15 s) and reports again against the same starting snapshot.
 //
-// Reading the second RSC line (14 calls in all, about 7 clients each):
-//   OsTask near +98: garbage collection freed none of them; a process that
-//                    stays up accumulates them (a true leak).
+// Reading the second RSC line (18 calls in all, about 7 clients each):
+//   OsTask near +126: garbage collection freed none of them; a process
+//                    that stays up accumulates them (a true leak).
 //   OsTask near +21 to +28: the clients of the first 10 calls were freed;
 //                    only the last 40 s or so of traffic is held.
+//   OsBSem / OsTimer: 60 s was not long enough for these to drop (stage 2).
+//                    If they drop by the second line, their holders (SIP
+//                    transactions?) are collected too; if not, they leak.
 // The sipX log shows the collector's own lines ("removeOldClients
-// deleting N of M SipClients"). Takes about 100 s: run with --timeout 600.
+// deleting N of M SipClients").
+//
+// Takes about 160 s, longer than the CI per-test timeout, so it runs only
+// with SIPX_RSC_LONG=1 in the environment (and --timeout 600); otherwise it
+// reports a skip.
 void sipXtapiTestSuite::testRscCallGarbageCollection()
 {
+    const char* longEnv = getenv("SIPX_RSC_LONG") ;
+    if (longEnv == NULL || strcmp(longEnv, "1") != 0)
+    {
+        SIPX_TEST_SKIP("long resource test (about 160 s); set SIPX_RSC_LONG=1 to run it") ;
+    }
+
     int index = 1000 ;
     rscCallOnce(index++) ;     // warm-up
 
-    RscBracket bracket("call x10 then 60 s of traffic") ;
+    RscBracket bracket("call x10 then 120 s of traffic") ;
     for (int i = 0; i < 10; i++)
     {
         rscCallOnce(index++) ;
     }
     bracket.report(10, 1500) ;
 
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 8; i++)
     {
         OsTask::delay(15000) ;
         rscCallOnce(index++) ;
     }
-    bracket.report(14, 1500) ;
+    bracket.report(18, 1500) ;
 }
 
 // Resource accounting (phase 2, stage 1), report only: what does

@@ -21,6 +21,7 @@
 #include <mp/MpidWinMM.h>
 #include <mp/MpInputDeviceManager.h>
 #include <mp/MpResNotificationMsg.h>
+#include <utl/UtlRscTrace.h>
 // EXTERNAL FUNCTIONS
 extern void showWaveError(char *syscall, int e, int N, int line) ;  // dmaTaskWnt.cpp
 
@@ -353,6 +354,7 @@ MpidWinMM::MpidWinMM(const UtlString& name,
 , mEscapeTick(0)
 , mFramesPushed(0)
 , mStaleDiscarded(0)
+, mWaveMemoryInWindows(0)
 , mWinAudioDeviceChangeCallback(NULL)
 , mDeviceEnumeratorPtr(NULL)
 {
@@ -535,35 +537,57 @@ MpidWinMM::~MpidWinMM()
         }
         else
         {
-            OsSysLog::add(FAC_AUDIO, PRI_CRIT,
-                "MpidWinMM::~MpidWinMM '%s' worker did not exit in %d ms "
-                "(stuck in a wave call on a removed device?); leaking "
-                "thread, event, message pools and wave buffers",
-                getDeviceName().data(), MPID_WINMM_JOIN_TIMEOUT_MS);
+            // Everything the worker can touch stays allocated. Wave
+            // buffers already quarantined by a fire escape were taken
+            // out of mpWaveBuffers then, so they are not counted twice.
+            long objects = 5;   // thread, event, message pools,
+                                // header array, buffer pointer array
+            long bytes = (long)(mNumInBuffers
+                                * (sizeof(WAVEHDR) + sizeof(LPSTR)));
+            for (unsigned i = 0; i < mNumInBuffers; i++)
+            {
+                if (mpWaveBuffers[i] != NULL)
+                {
+                    objects++;
+                    bytes += (long)mWaveBufSize;
+                }
+            }
+            char what[256];
+            char reason[256];
+            snprintf(what, sizeof(what),
+                "MpidWinMM '%s' worker thread, event, message pools and "
+                "wave memory", getDeviceName().data());
+            snprintf(reason, sizeof(reason),
+                "~MpidWinMM: worker did not exit in %d ms (stuck in a "
+                "wave call on a removed device?)",
+                MPID_WINMM_JOIN_TIMEOUT_MS);
+            UtlRscCount::quarantine(what, objects, bytes, reason, true);
         }
     }
 
-    unregisterDeviceEnumerator(mDeviceEnumeratorPtr, mWinAudioDeviceChangeCallback);
-    delete mWinAudioDeviceChangeCallback;
-    mWinAudioDeviceChangeCallback = NULL;
+    // NULL after prepareForRetire, which already unregistered and left
+    // the notifier allocated on purpose.
+    if (mWinAudioDeviceChangeCallback != NULL)
+    {
+        unregisterDeviceEnumerator(mDeviceEnumeratorPtr, mWinAudioDeviceChangeCallback);
+        delete mWinAudioDeviceChangeCallback;
+        mWinAudioDeviceChangeCallback = NULL;
+    }
 
-    // TODO: need to unallocate mDeviceEnumeratorPtr?
+    // Release the enumerator getWinDeviceEnumerator created. The
+    // CoInitialize made with it is not undone (known, recorded): it belongs
+    // to the apartment of whichever thread constructed this driver.
+    SAFE_RELEASE(mDeviceEnumeratorPtr);
 
-    // Delete the sample headers and sample buffer pointers..
+    // Free the wave buffers and arrays, unless Windows may still own the
+    // buffers and headers (releaseWaveMemory quarantines those).
     if (workerJoined)
     {
-        unsigned i;
-        for (i = 0; i < mNumInBuffers; i++)
-        {
-            assert(mpWaveBuffers[i] == NULL);
-            if (mpWaveBuffers[i] != NULL)
-            {
-                delete[] mpWaveBuffers[i];
-                mpWaveBuffers[i] = NULL;
-            }
-        }
+        releaseWaveMemory("~MpidWinMM", FALSE);
         delete[] mpWaveBuffers;
         delete[] mpWaveHeaders;
+        mpWaveBuffers = NULL;
+        mpWaveHeaders = NULL;
     }
 }
 
@@ -638,6 +662,10 @@ OsStatus MpidWinMM::enableDevice(unsigned samplesPerFrame,
         return OS_FAILED;
     }
 
+    // A dropped handle that no disable reached may have left the current
+    // headers and buffers with Windows. Never reuse them.
+    releaseWaveMemory("enableDevice", FALSE);
+
 
     // New capture session: advance the generation so any work still
     // queued from a previous session is discarded by the worker, allow
@@ -691,8 +719,8 @@ OsStatus MpidWinMM::enableDevice(unsigned samplesPerFrame,
         // invalidate the handle, and the device driver itself,
         status = OS_FAILED;
         showWaveError("MpidWinMM::enableDevice", res, -1, __LINE__);
-        waveInClose(mDevHandle);
-        mDevHandle = NULL; // Open didn't work, reset device handle to NULL
+        // The handle is undefined after a failed open: never close it.
+        mDevHandle = NULL;
         // mWinMMDeviceId intentionally NOT cleared (see file header
         // comment): waveInOpen failure does not prove the device is
         // gone.
@@ -701,6 +729,10 @@ OsStatus MpidWinMM::enableDevice(unsigned samplesPerFrame,
         return status;
     }
 
+
+    // From here until a successful waveInClose, Windows may hold our
+    // headers and buffers. See mWaveMemoryInWindows.
+    InterlockedExchange(&mWaveMemoryInWindows, 1);
 
     // Allocate the buffers we are going to use to receive audio data from
     // the windows audio input callback.
@@ -725,23 +757,19 @@ OsStatus MpidWinMM::enableDevice(unsigned samplesPerFrame,
         if (res != MMSYSERR_NOERROR)
         {
             showWaveError("waveInPrepareHeader", res, i, __LINE__);
-            waveInClose(mDevHandle);
-            mDevHandle = NULL;
+            // Headers 0..i-1 are prepared and queued.
+            releaseFailedEnable(i, "enableDevice (prepare)");
             // mWinMMDeviceId intentionally NOT cleared.
-
-            // and return OS_FAILED.
-            return status;
+            return OS_FAILED;
         }
         res = waveInAddBuffer(mDevHandle, pWaveHdr, sizeof(WAVEHDR));
         if (res != MMSYSERR_NOERROR)
         {
             showWaveError("waveInAddBuffer", res, i, __LINE__);
-            waveInClose(mDevHandle);
-            mDevHandle = NULL;
+            // Header i is prepared but not queued.
+            releaseFailedEnable(i + 1, "enableDevice (add buffer)");
             // mWinMMDeviceId intentionally NOT cleared.
-
-            // and return OS_FAILED.
-            return status;
+            return OS_FAILED;
         }
     }
 
@@ -753,8 +781,7 @@ OsStatus MpidWinMM::enableDevice(unsigned samplesPerFrame,
         // invalidate the handle and the device driver itself,
         status = OS_FAILED;
         showWaveError("waveInStart", res, -1, __LINE__);
-        waveInClose(mDevHandle);
-        mDevHandle = NULL;
+        releaseFailedEnable(mNumInBuffers, "enableDevice (start)");
         // mWinMMDeviceId intentionally NOT cleared.
 
         // and return OS_FAILED.
@@ -858,11 +885,14 @@ OsStatus MpidWinMM::disableDevice()
             OsSysLog::add(FAC_MP, PRI_CRIT,
                 "MpidWinMM::disableDevice '%s' worker stuck in a wave "
                 "call for %d ms; skipping waveInReset/waveInClose, "
-                "leaking handle %p and %d buffers; driver must be "
-                "retired, not deleted",
+                "abandoning handle %p; driver must be retired, not "
+                "deleted",
                 getDeviceName().data(), MPID_WINMM_JOIN_TIMEOUT_MS,
-                (void*)mDevHandle, mNumInBuffers);
+                (void*)mDevHandle);
             mDevHandle = NULL;
+            // The handle was never closed: Windows and the stuck worker
+            // may still use the headers and buffers.
+            releaseWaveMemory("disableDevice (escape)", TRUE);
             // mWinMMDeviceId intentionally NOT cleared.
             return OS_SUCCESS;
         }
@@ -925,22 +955,13 @@ OsStatus MpidWinMM::disableDevice()
     if (mDevHandle)
     {
         OsSysLog::add(FAC_MP, PRI_NOTICE, "MpidWinMM::disableDevice calling waveInClose");
-        res = waveInClose(mDevHandle);
-        if (res != MMSYSERR_NOERROR)
-        {
-            showWaveError("waveInClose", res, -1, __LINE__);
-        }
     }
+    closeWaveHandle("disableDevice");
 
-    // Delete the buffers that were allocated in enableDevice()
-    for (i = 0; i < mNumInBuffers; i++)
-    {
-        delete[] mpWaveBuffers[i];
-        mpWaveBuffers[i] = NULL;
-    }
-
-    // set the device handle to NULL, since it no longer is valid.
-    mDevHandle = NULL;
+    // Free the buffers allocated in enableDevice(), or quarantine them if
+    // the handle was dropped or its close failed: Windows may still write
+    // into them.
+    releaseWaveMemory("disableDevice", FALSE);
 
     // Clear out all the wave header information.
     mSamplesPerFrame = 0;
@@ -1136,6 +1157,18 @@ DWORD WINAPI MpidWinMM::ThreadWMMInProc(LPVOID lpMessage)
 
 void MpidWinMM::finalizeProcessedHeader(WAVEHDR* pWaveHdr)
 {
+    // A header outside the current array belongs to a handle whose wave
+    // memory was quarantined (releaseWaveMemory). Never read it, and never
+    // recycle it into the current handle.
+    uintptr_t hdrAddr = (uintptr_t)pWaveHdr;
+    uintptr_t arrayAddr = (uintptr_t)mpWaveHeaders;
+    if (mpWaveHeaders == NULL || hdrAddr < arrayAddr
+        || hdrAddr >= arrayAddr + mNumInBuffers * sizeof(WAVEHDR))
+    {
+        InterlockedIncrement(&mStaleDiscarded);
+        return;
+    }
+
     assert(pWaveHdr != NULL);
     assert(pWaveHdr->lpData != NULL);
     assert(pWaveHdr->dwBufferLength
@@ -1162,28 +1195,42 @@ void MpidWinMM::finalizeProcessedHeader(WAVEHDR* pWaveHdr)
     mCurrentFrameTime += (mSamplesPerFrame*1000)/mSamplesPerSec;
     InterlockedIncrement(&mFramesPushed);
 
-    // disableDevice may have set the stop flag while pushFrame was
-    // blocked on manager locks. Teardown has begun: make no wave call
-    // and touch no device state.
+    // Raise the in-call flag BEFORE checking the stop flag.
+    // disableDevice sets mWorkerStop and then waits for mWorkerInWaveCall
+    // to be 0. With both flags interlocked, either disable sees this call
+    // and waits for it, or this call sees the stop and makes no wave call.
+    // Checking the stop flag first left a window in which disable saw no
+    // call and issued waveInReset while waveInAddBuffer was starting.
+    // disableDevice may also have set the stop flag while pushFrame was
+    // blocked on manager locks.
+    InterlockedExchange(&mWorkerInWaveCall, 1);
     if (InterlockedCompareExchange(&mWorkerStop, 0, 0) != 0)
     {
+        InterlockedExchange(&mWorkerInWaveCall, 0);
         return;
     }
 
-    InterlockedExchange(&mWorkerInWaveCall, 1);
     MMRESULT res = waveInAddBuffer(mDevHandle, pWaveHdr, sizeof(WAVEHDR));
-    InterlockedExchange(&mWorkerInWaveCall, 0);
-    if (res != MMSYSERR_NOERROR
-        && InterlockedCompareExchange(&mWorkerStop, 0, 0) == 0)
+    UtlBoolean addFailed = (res != MMSYSERR_NOERROR
+        && InterlockedCompareExchange(&mWorkerStop, 0, 0) == 0);
+    if (addFailed)
     {
         showWaveError("waveInAddBuffer", res, -1, __LINE__);
         mnAddBufferFailures++;
         if (mnAddBufferFailures >= mNumInBuffers)
         {
-            waveInClose(mDevHandle);
-            mDevHandle = NULL;
+            // Still inside the in-call bracket, so this close can never
+            // overlap a waveInReset from disableDevice. A failed close
+            // leaves the memory with Windows; disableDevice then
+            // quarantines it.
+            closeWaveHandle("finalizeProcessedHeader");
             // mWinMMDeviceId intentionally NOT cleared.
         }
+    }
+    InterlockedExchange(&mWorkerInWaveCall, 0);
+
+    if (addFailed)
+    {
         if (res == MMSYSERR_NODRIVER)
         {
             mIsOpen = FALSE;
@@ -1206,6 +1253,126 @@ void MpidWinMM::finalizeProcessedHeader(WAVEHDR* pWaveHdr)
 }
 
 /* //////////////////////////// PRIVATE /////////////////////////////////// */
+
+void MpidWinMM::prepareForRetire()
+{
+    // The notifier holds the device manager, which is deleted after the
+    // retire. Stop its notifications. The notifier itself stays
+    // allocated: a notification may be running on a COM thread now.
+    if (mWinAudioDeviceChangeCallback != NULL)
+    {
+        unregisterDeviceEnumerator(mDeviceEnumeratorPtr, mWinAudioDeviceChangeCallback);
+        mWinAudioDeviceChangeCallback = NULL;
+
+        char what[256];
+        snprintf(what, sizeof(what), "MpidWinMM '%s' device watcher",
+                 getDeviceName().data());
+        UtlRscCount::quarantine(what, 1,
+            (long)sizeof(MpWinInputAudioDeviceNotifier),
+            "driver retired; unregistered, a notification may still be "
+            "running", false);
+    }
+}
+
+UtlBoolean MpidWinMM::closeWaveHandle(const char* where)
+{
+    if (mDevHandle == NULL)
+    {
+        return InterlockedCompareExchange(&mWaveMemoryInWindows, 0, 0) == 0;
+    }
+
+    HWAVEIN handle = mDevHandle;
+    MMRESULT res = waveInClose(handle);
+    mDevHandle = NULL;
+    if (res == MMSYSERR_NOERROR)
+    {
+        // Windows has returned every header and buffer.
+        InterlockedExchange(&mWaveMemoryInWindows, 0);
+        return TRUE;
+    }
+
+    showWaveError("waveInClose", res, -1, __LINE__);
+    OsSysLog::add(FAC_MP, PRI_WARNING,
+        "MpidWinMM::%s '%s' waveInClose(%p) failed (%d); handle dropped, "
+        "its headers and buffers stay with Windows",
+        where, getDeviceName().data(), (void*)handle, (int)res);
+    return FALSE;
+}
+
+void MpidWinMM::releaseWaveMemory(const char* where, UtlBoolean critical)
+{
+    unsigned i;
+    if (InterlockedCompareExchange(&mWaveMemoryInWindows, 0, 0) == 0)
+    {
+        for (i = 0; i < mNumInBuffers; i++)
+        {
+            delete[] mpWaveBuffers[i];
+            mpWaveBuffers[i] = NULL;
+        }
+        return;
+    }
+
+    // Windows may still write into these: leak the buffers and the header
+    // array, and continue on a fresh header array so an abandoned handle
+    // and a new one never share a header.
+    long objects = 1;
+    long bytes = (long)(mNumInBuffers * sizeof(WAVEHDR));
+    for (i = 0; i < mNumInBuffers; i++)
+    {
+        if (mpWaveBuffers[i] != NULL)
+        {
+            objects++;
+            bytes += (long)mWaveBufSize;
+            mpWaveBuffers[i] = NULL;
+        }
+    }
+    WAVEHDR* pFreshHeaders = new WAVEHDR[mNumInBuffers];
+    memset(pFreshHeaders, 0, mNumInBuffers * sizeof(WAVEHDR));
+    mpWaveHeaders = pFreshHeaders;
+    InterlockedExchange(&mWaveMemoryInWindows, 0);
+
+    char what[256];
+    char reason[256];
+    snprintf(what, sizeof(what), "MpidWinMM '%s' wave buffers and header array",
+             getDeviceName().data());
+    snprintf(reason, sizeof(reason), "%s: %s", where,
+             critical ? "disable escaped; a worker is stuck in a wave call on the handle"
+                      : "wave handle not closed; Windows may still write into them");
+    UtlRscCount::quarantine(what, objects, bytes, reason, critical ? true : false);
+}
+
+void MpidWinMM::releaseFailedEnable(unsigned nPrepared, const char* where)
+{
+    // The worker must not act on anything the reset returns: those headers
+    // belong to a session that never started. No data arrives before
+    // waveInStart, so nothing is in progress on the worker here.
+    InterlockedExchange(&mWorkerStop, 1);
+
+    OsSysLog::add(FAC_MP, PRI_WARNING,
+        "MpidWinMM::%s '%s' failed; releasing the partial session "
+        "(%u headers prepared)",
+        where, getDeviceName().data(), nPrepared);
+
+    MMRESULT res;
+    if (mDevHandle != NULL)
+    {
+        res = waveInReset(mDevHandle);
+        if (res != MMSYSERR_NOERROR)
+        {
+            showWaveError("waveInReset", res, -1, __LINE__);
+        }
+        for (unsigned i = 0; i < nPrepared && i < mNumInBuffers; i++)
+        {
+            res = waveInUnprepareHeader(mDevHandle, &mpWaveHeaders[i], sizeof(WAVEHDR));
+            if (res != MMSYSERR_NOERROR)
+            {
+                showWaveError("waveInUnprepareHeader", res, i, __LINE__);
+            }
+        }
+    }
+    closeWaveHandle(where);
+    releaseWaveMemory(where, FALSE);
+}
 
 int MpidWinMM::resolveDeviceIdByName()
 {

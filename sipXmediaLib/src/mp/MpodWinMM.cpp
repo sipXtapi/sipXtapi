@@ -36,6 +36,7 @@
 #include <mp/MpOutputDeviceManager.h>
 #include <mp/MpResNotificationMsg.h>
 #include <mp/MpMMTimer.h>
+#include <utl/UtlRscTrace.h>
 
 // DEFINES
 #define LOW_WAVEBUF_LVL 7
@@ -506,12 +507,22 @@ MpodWinMM::~MpodWinMM()
    OsSysLog::add(FAC_MP, PRI_DEBUG,
         "MpodWinMM::~MpodWinMM(%s)", getDeviceName().data());
 
-   // Unregister the callback interface
-   MpidWinMM::unregisterDeviceEnumerator(mDeviceEnumeratorPtr, mWinAudioDeviceChangeCallback);
-   delete mWinAudioDeviceChangeCallback;
-   mWinAudioDeviceChangeCallback = NULL;
+   // Unregister the callback interface. NULL after prepareForRetire,
+   // which already unregistered and left the notifier allocated on purpose.
+   if (mWinAudioDeviceChangeCallback != NULL)
+   {
+      MpidWinMM::unregisterDeviceEnumerator(mDeviceEnumeratorPtr, mWinAudioDeviceChangeCallback);
+      delete mWinAudioDeviceChangeCallback;
+      mWinAudioDeviceChangeCallback = NULL;
+   }
 
-   // TODO: need to unallocate mDeviceEnumeratorPtr?
+   // Release the enumerator MpidWinMM::getWinDeviceEnumerator created.
+   // The CoInitialize made with it is not undone (known, recorded).
+   if (mDeviceEnumeratorPtr != NULL)
+   {
+      mDeviceEnumeratorPtr->Release();
+      mDeviceEnumeratorPtr = NULL;
+   }
 
    // We shouldn't be enabled, assert that we aren't.
    // If we happen to still be enabled at this point, disable the device.
@@ -575,14 +586,29 @@ MpodWinMM::~MpodWinMM()
       mpWaveBuffers = NULL;
       mpWaveHeaders = NULL;
    }
-   else
+   else if (!mLastDisableEscaped)
    {
-      OsSysLog::add(FAC_MP, PRI_CRIT,
-         "MpodWinMM::~MpodWinMM '%s' leaking wave buffers: %d push(es) still "
-         "in flight, wave handle %s",
-         getDeviceName().data(), (int)mPushInFlight,
-         mWaveMemoryInWindows ? "not closed (Windows may still use them)"
-                              : "closed");
+      // (After an escaped disable they were quarantined there already.)
+      long objects = 2;   // header array, buffer pointer array
+      long bytes = (long)(mNumOutBuffers * (sizeof(WAVEHDR) + sizeof(LPSTR)));
+      for (i = 0; i < mNumOutBuffers; i++)
+      {
+         if (mpWaveBuffers[i] != NULL)
+         {
+            objects++;
+            bytes += (long)mWaveBufSize;
+         }
+      }
+      char what[256];
+      char reason[256];
+      snprintf(what, sizeof(what), "MpodWinMM '%s' wave buffers and header array",
+               getDeviceName().data());
+      snprintf(reason, sizeof(reason),
+               "~MpodWinMM: %d push(es) still in flight, wave handle %s",
+               (int)mPushInFlight,
+               mWaveMemoryInWindows ? "not closed (Windows may still use them)"
+                                    : "closed");
+      UtlRscCount::quarantine(what, objects, bytes, reason, true);
    }
 
    // A driver whose disable escaped has its callback thread stuck inside a
@@ -592,12 +618,16 @@ MpodWinMM::~MpodWinMM()
    // than deleting them; this is the backstop for any other delete.
    if (mLastDisableEscaped)
    {
-      OsSysLog::add(FAC_MP, PRI_CRIT,
-         "MpodWinMM::~MpodWinMM '%s' deleted %lu ms after its disable "
-         "escaped; not waiting for the stuck callback thread, leaking "
-         "its message pools",
-         getDeviceName().data(),
-         (unsigned long)(GetTickCount() - mEscapeTick));
+      char what[256];
+      char reason[256];
+      snprintf(what, sizeof(what),
+               "MpodWinMM '%s' callback thread and message pools",
+               getDeviceName().data());
+      snprintf(reason, sizeof(reason),
+               "~MpodWinMM: deleted %lu ms after its disable escaped; not "
+               "waiting for the stuck callback thread",
+               (unsigned long)(GetTickCount() - mEscapeTick));
+      UtlRscCount::quarantine(what, 2, 0, reason, true);
       return;
    }
 
@@ -747,8 +777,8 @@ OsStatus MpodWinMM::enableDevice(unsigned samplesPerFrame,
       // If waveOutOpen failed, print out the error info,
       // invalidate the handle, and the device driver itself,
       showWaveError("MpodWinMM::enableDevice", res, -1, __LINE__);
-      waveOutClose(mDevHandle);
-      mDevHandle = NULL; // Open didn't work, reset device handle to NULL
+      // The handle is undefined after a failed open: never close it.
+      mDevHandle = NULL;
       // mWinMMDeviceId intentionally NOT cleared (see file header
       // comment): waveOutOpen failure does not prove the device is gone.
 
@@ -807,8 +837,7 @@ OsStatus MpodWinMM::enableDevice(unsigned samplesPerFrame,
       if ( res != MMSYSERR_NOERROR )
       {
          showWaveError("waveOutPrepareHeader", res, i, __LINE__);
-         waveOutClose(mDevHandle);
-         mDevHandle = NULL;
+         releaseFailedEnable("enableDevice (prepare)");
          // mWinMMDeviceId intentionally NOT cleared.
 
          switchToMMTimer();
@@ -836,8 +865,7 @@ OsStatus MpodWinMM::enableDevice(unsigned samplesPerFrame,
       OsSysLog::add(FAC_MP, PRI_ERR, 
                     "During windows device driver enable, "
                     "Error kickstart pushing silent frames!");
-      waveOutClose(mDevHandle);
-      mDevHandle = NULL;
+      releaseFailedEnable("enableDevice (kick-start)");
       // mWinMMDeviceId intentionally NOT cleared.
 
       // and return OS_FAILED.
@@ -888,7 +916,6 @@ OsStatus MpodWinMM::disableDevice()
           GetCurrentThreadId(), (int)mIsEnabled, mDevHandle, mpTickerTimer);
 
    OsStatus status = OS_SUCCESS;
-   MMRESULT   res;
 
    OsSysLog::add(FAC_MP, PRI_DEBUG,
        "MpodWinMM::disableDevice()");
@@ -933,19 +960,7 @@ OsStatus MpodWinMM::disableDevice()
    audioOutCallH = NULL;
 #endif // USE_OLD_VOLUME_REGULATION_CODE ]
 
-   if (mDevHandle)
-   {
-      res = waveOutClose(mDevHandle);
-      if ( res != MMSYSERR_NOERROR )
-      {
-         showWaveError("waveOutClose", res, -1, __LINE__);
-      }
-      else
-      {
-         // Windows has returned every header and buffer.
-         mWaveMemoryInWindows = FALSE;
-      }
-   }
+   closeWaveHandle("disableDevice");
 
    // Delete the buffers that were allocated in enableDevice(), unless a
    // push is still in flight. A push that passed the isEnabled() check
@@ -991,10 +1006,13 @@ OsStatus MpodWinMM::disableDevice()
       }
       mEmptyHdrVPtrListsMutex.release();
       mWaveMemoryInWindows = FALSE;
-      OsSysLog::add(FAC_MP, PRI_WARNING,
-         "MpodWinMM::disableDevice '%s' wave handle was not closed; leaking "
-         "%d wave buffers and the header array, Windows may still use them",
-         getDeviceName().data(), mNumOutBuffers);
+      char what[256];
+      snprintf(what, sizeof(what), "MpodWinMM '%s' wave buffers and header array",
+               getDeviceName().data());
+      UtlRscCount::quarantine(what, (long)mNumOutBuffers + 1,
+         (long)(mNumOutBuffers * (mWaveBufSize + sizeof(WAVEHDR))),
+         "disableDevice: wave handle not closed; Windows may still use them",
+         false);
    }
    else if (mPushInFlight == 0)
    {
@@ -1006,10 +1024,16 @@ OsStatus MpodWinMM::disableDevice()
    }
    else
    {
-      OsSysLog::add(FAC_MP, PRI_CRIT,
-         "MpodWinMM::disableDevice '%s' leaking %d wave buffers: %d push(es) "
-         "still in flight, likely blocked in a wave call on a removed device",
-         getDeviceName().data(), mNumOutBuffers, (int)mPushInFlight);
+      char what[256];
+      char reason[256];
+      snprintf(what, sizeof(what), "MpodWinMM '%s' wave buffers and header array",
+               getDeviceName().data());
+      snprintf(reason, sizeof(reason),
+               "disableDevice: %d push(es) still in flight, likely blocked in "
+               "a wave call on a removed device", (int)mPushInFlight);
+      UtlRscCount::quarantine(what, (long)mNumOutBuffers + 1,
+         (long)(mNumOutBuffers * (mWaveBufSize + sizeof(WAVEHDR))),
+         reason, true);
 
       // Fire escape: the callback thread is stuck in a wave call and
       // references this object. Mark the driver so it is never re-enabled,
@@ -1101,6 +1125,65 @@ OsStatus MpodWinMM::resetDevice()
     }
 
     return (status);
+}
+
+void MpodWinMM::prepareForRetire()
+{
+   // The notifier holds the device manager and this driver; the manager
+   // is deleted after the retire. Stop its notifications. The
+   // notifier itself stays allocated: a notification may be running on
+   // a COM thread now.
+   if (mWinAudioDeviceChangeCallback != NULL)
+   {
+      MpidWinMM::unregisterDeviceEnumerator(mDeviceEnumeratorPtr, mWinAudioDeviceChangeCallback);
+      mWinAudioDeviceChangeCallback = NULL;
+
+      char what[256];
+      snprintf(what, sizeof(what), "MpodWinMM '%s' device watcher",
+               getDeviceName().data());
+      UtlRscCount::quarantine(what, 1,
+         (long)sizeof(MpWinOutputAudioDeviceNotifier),
+         "driver retired; unregistered, a notification may still be "
+         "running", false);
+   }
+}
+
+UtlBoolean MpodWinMM::closeWaveHandle(const char* where)
+{
+   if (mDevHandle == NULL)
+   {
+      return !mWaveMemoryInWindows;
+   }
+
+   HWAVEOUT handle = mDevHandle;
+   MMRESULT res = waveOutClose(handle);
+   mDevHandle = NULL;
+   if (res == MMSYSERR_NOERROR)
+   {
+      // Windows has returned every header and buffer.
+      mWaveMemoryInWindows = FALSE;
+      return TRUE;
+   }
+
+   showWaveError("waveOutClose", res, -1, __LINE__);
+   OsSysLog::add(FAC_MP, PRI_WARNING,
+      "MpodWinMM::%s '%s' waveOutClose(%p) failed (%d); handle dropped, "
+      "its headers and buffers stay with Windows",
+      where, getDeviceName().data(), (void*)handle, (int)res);
+   return FALSE;
+}
+
+void MpodWinMM::releaseFailedEnable(const char* where)
+{
+   OsSysLog::add(FAC_MP, PRI_WARNING,
+      "MpodWinMM::%s '%s' failed; releasing the partial session",
+      where, getDeviceName().data());
+
+   // disableDevice is the complete teardown for whatever enable reached:
+   // the header lists, reset, unprepare (a no-op on an unprepared
+   // header), close, and freeing or quarantining the wave memory.
+   mIsEnabled = TRUE;
+   disableDevice();
 }
 
 int MpodWinMM::resolveDeviceIdByName()
@@ -1330,8 +1413,7 @@ OsStatus MpodWinMM::internalPushFrame(unsigned int numSamples,
                }
                else
                {
-                   waveOutClose(mDevHandle);
-                   mDevHandle = NULL;
+                   closeWaveHandle("internalPushFrame (prepare)");
                    // mWinMMDeviceId intentionally NOT cleared.
                    switchToMMTimer();
                    // Have to lie to keep the flowgraph going
@@ -1382,8 +1464,7 @@ OsStatus MpodWinMM::internalPushFrame(unsigned int numSamples,
                {
                    // Then close the device. mWinMMDeviceId is left
                    // intact -- the named device may still be valid.
-                   waveOutClose(mDevHandle);
-                   mDevHandle = NULL;
+                   closeWaveHandle("internalPushFrame (write)");
                    switchToMMTimer();
                    // Have to lie to keep the flowgraph going
                    status = OS_SUCCESS;

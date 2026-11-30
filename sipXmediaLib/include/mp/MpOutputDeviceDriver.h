@@ -204,6 +204,15 @@ public:
      /// retired, never deleted. Platform-neutral; base returns FALSE.
    virtual UtlBoolean lastDisableEscaped() const { return FALSE; }
 
+     /// @brief Called once by the device manager when it retires this
+     /// driver (lastDisableEscaped() was TRUE) instead of deleting it.
+     /// The driver must stop anything that could call back into objects
+     /// that are about to be deleted (for example a platform device-change
+     /// watcher holding the manager pointer). Called without the manager
+     /// lock held. The object itself stays allocated for the life of the
+     /// process. Platform-neutral; base does nothing.
+   virtual void prepareForRetire() {}
+
 //@}
 
 /* //////////////////////////// PROTECTED ///////////////////////////////// */

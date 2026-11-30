@@ -247,6 +247,7 @@ public:
             // A stuck thread may still reference it: retire, never delete.
             printf("tearDown: input driver '%s' escaped teardown; leaking it\n",
                    pDriver->getDeviceName().data());
+            pDriver->prepareForRetire();
          }
          else
          {
@@ -1290,7 +1291,8 @@ protected:
 
          benchStopGraph(outId, source, sink);
          mpInputDeviceManager->removeDevice(inId);
-         if (!pDriver->lastDisableEscaped()) delete pDriver;
+         if (pDriver->lastDisableEscaped()) pDriver->prepareForRetire();
+         else delete pDriver;
 
          CPPUNIT_ASSERT_EQUAL_MESSAGE(line.data(), 0, benchTrigger("connect", line));
       }
@@ -1381,7 +1383,8 @@ protected:
          OsTask::delay(250);
          CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, mpInputDeviceManager->disableDevice(oldId));
          mpInputDeviceManager->removeDevice(oldId);
-         if (!pOld->lastDisableEscaped()) delete pOld;
+         if (pOld->lastDisableEscaped()) pOld->prepareForRetire();
+         else delete pOld;
          CPPUNIT_ASSERT_EQUAL_MESSAGE(line.data(), 0, benchTrigger("connect", line));
 
          // Fresh driver on the returned device: must stream real audio.
