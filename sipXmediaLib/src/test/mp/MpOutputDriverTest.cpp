@@ -259,10 +259,9 @@ public:
    }
 
    // Resource accounting: construct and destroy output drivers (each has
-   // a device watcher, a COM device enumerator and a callback thread) at
-   // two sizes. Before the enumerator release every driver left its
-   // COM device enumerator behind; this
-   // reports what remains. Report only.
+   // a device watcher, a COM device enumerator, a callback thread and an
+   // event) at two sizes. Nothing may be left behind per driver: no
+   // Windows handle, no quarantine.
    void testRscConstructDestroy()
    {
 #  ifdef WIN32
@@ -276,16 +275,35 @@ public:
       delete pDriver;
 
       const int sizes[] = {10, 20};
+      long handleDelta[2] = {0, 0};
+      long quarDelta = 0;
       for (int s = 0; s < 2; s++)
       {
          RscBracket bracket("output driver construct/destroy");
+         UtlRscSnapshot before;
          for (int i = 0; i < sizes[s]; i++)
          {
             pDriver = new OUTPUT_DRIVER(OUTPUT_DRIVER_CONSTRUCTOR_PARAMS);
             delete pDriver;
          }
          bracket.report(sizes[s], 200);
+         UtlRscSnapshot after;
+         handleDelta[s] = after.process().handles - before.process().handles;
+         quarDelta += after.live(UtlRscCount::QUARANTINED_OBJECTS)
+                      - before.live(UtlRscCount::QUARANTINED_OBJECTS);
       }
+
+      // Handles per driver from the difference of the two sizes, so a
+      // one-time handle cancels out. A leak of one handle per driver
+      // adds 10; allow 2 for unrelated process activity.
+      char msg[256];
+      snprintf(msg, sizeof(msg),
+               "output driver construct/destroy leaves Windows handles: "
+               "%ld after 10 drivers, %ld after 20",
+               handleDelta[0], handleDelta[1]);
+      CPPUNIT_ASSERT_MESSAGE(msg, handleDelta[1] - handleDelta[0] <= 2);
+      CPPUNIT_ASSERT_MESSAGE("construct/destroy must not quarantine anything",
+                             quarDelta == 0);
 #  else
       SIPX_TEST_SKIP("MpodWinMM is Windows-only");
 #  endif

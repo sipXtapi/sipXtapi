@@ -413,8 +413,9 @@ MpidWinMM::MpidWinMM(const UtlString& name,
                 }
             }
         }
-
-
+        // The collection itself must be released too, or every driver
+        // leaves it (and a Windows handle) behind.
+        SAFE_RELEASE(winDeviceCollection);
     }
 
     // Register derived handler from IMMNotificationClient

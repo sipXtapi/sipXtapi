@@ -621,20 +621,51 @@ MpodWinMM::~MpodWinMM()
       char what[256];
       char reason[256];
       snprintf(what, sizeof(what),
-               "MpodWinMM '%s' callback thread and message pools",
+               "MpodWinMM '%s' callback thread (still running), its thread "
+               "and event handles, message pools",
                getDeviceName().data());
       snprintf(reason, sizeof(reason),
                "~MpodWinMM: deleted %lu ms after its disable escaped; not "
                "waiting for the stuck callback thread",
                (unsigned long)(GetTickCount() - mEscapeTick));
-      UtlRscCount::quarantine(what, 2, 0, reason, true);
+      UtlRscCount::quarantine(what, 4, 0, reason, true);
       return;
    }
 
-   // Delete synchronization thread
+   // Stop the callback thread, waiting a bounded time. If it does not
+   // exit, it may still use the event and the message pools: close and
+   // free nothing, and record the leak.
    mExitFlag = TRUE;
-   SetEvent(mCallbackEvent);
-   WaitForSingleObject(mCallbackThread, INFINITE);
+   if (mCallbackEvent != NULL)
+   {
+      SetEvent(mCallbackEvent);
+   }
+   if (mCallbackThread != NULL)
+   {
+      if (WaitForSingleObject(mCallbackThread, MPOD_WINMM_JOIN_TIMEOUT_MS)
+          != WAIT_OBJECT_0)
+      {
+         char what[256];
+         char reason[256];
+         snprintf(what, sizeof(what),
+                  "MpodWinMM '%s' callback thread (still running), its "
+                  "thread and event handles, message pools",
+                  getDeviceName().data());
+         snprintf(reason, sizeof(reason),
+                  "~MpodWinMM: callback thread did not exit in %d ms "
+                  "(stuck in a wave call on a removed device?)",
+                  MPOD_WINMM_JOIN_TIMEOUT_MS);
+         UtlRscCount::quarantine(what, 4, 0, reason, true);
+         return;
+      }
+      CloseHandle(mCallbackThread);
+      mCallbackThread = NULL;
+   }
+   if (mCallbackEvent != NULL)
+   {
+      CloseHandle(mCallbackEvent);
+      mCallbackEvent = NULL;
+   }
 
 #ifdef DONTUSE_SLIST
    mListSignaled.destroyAll();

@@ -36,6 +36,12 @@
 // this; one blocked inside a wave call on a removed device may never return.
 #define MPOD_WINMM_PUSH_DRAIN_TIMEOUT_MS 200
 
+// How long the destructor waits for the callback thread to exit. Bounded
+// like MpidWinMM's worker join, so a thread stuck in a wave call cannot
+// hang teardown (sipxUnInitialize). Longer than the input join: this
+// thread also runs the ticker's pushFrame. A healthy thread exits at once.
+#define MPOD_WINMM_JOIN_TIMEOUT_MS 2000
+
 //#define DONTUSE_SLIST
 #if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)
 #  define DONTUSE_SLIST
