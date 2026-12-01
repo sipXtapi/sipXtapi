@@ -1277,10 +1277,10 @@ protected:
          fflush(stdout);
          CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, st);
          // KNOWN FAILURE (phase 2): in-flight iterations intermittently
-         // take 2.6-4.6 s. Attributed by the disable log triple: lookup
-         // 0 ms, NOTICE entry -> exit carries all of it -- waveInReset
-         // waiting on the USB stack's own cancellation while the removal
-         // is still in progress. Bounded (a wedge is 60 s+), but the app
+         // take 2.6-4.6 s. The disable log shows where: waveInReset returns
+         // in about 10 ms and waveInClose carries the time (2422 ms in one
+         // in-flight iteration, 846 ms in another) while the removal is
+         // still in progress. Bounded (a wedge is 60 s+), but the app
          // thread stalls. Fix is teardown off the app thread (worker
          // executes reset/close, disable returns immediately) together
          // with the watcher's deferred disable, which avoids the window
