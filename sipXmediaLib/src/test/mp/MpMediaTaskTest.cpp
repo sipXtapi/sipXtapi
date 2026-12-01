@@ -1,5 +1,5 @@
 //  
-// Copyright (C) 2006-2017 SIPez LLC.  All rights reserved.
+// Copyright (C) 2006-2026 SIPez LLC.  All rights reserved.
 //
 // Copyright (C) 2004-2006 SIPfoundry Inc.
 // Licensed by SIPfoundry under the LGPL license.
@@ -22,6 +22,81 @@
 #include <mp/MpFlowGraphBase.h>
 
 #include <mp/MpMisc.h>
+#include <mp/MpAudioResource.h>
+#include <os/OsBSem.h>
+#include <os/OsTask.h>
+
+// Resource whose processing blocks while it is told to stall, so a test can
+// stop the media task inside a frame deterministically.
+class MpStallResource : public MpAudioResource
+{
+public:
+   MpStallResource(const UtlString& rName)
+   : MpAudioResource(rName, 0, 1, 0, 1)
+   , mStall(1)
+   , mEntered(0)
+   , mGate(OsBSem::Q_PRIORITY, OsBSem::EMPTY)
+   {}
+
+     /// Stop stalling and let a blocked frame continue.
+   void open()
+   {
+      mStall = 0;
+      mGate.release();
+   }
+
+   volatile int mStall;    ///< 1 while frames block
+   volatile int mEntered;  ///< 1 once the media task blocked in here
+
+protected:
+   UtlBoolean doProcessFrame(MpBufPtr inBufs[], MpBufPtr outBufs[],
+                             int inBufsSize, int outBufsSize,
+                             UtlBoolean isEnabled, int samplesPerFrame,
+                             int samplesPerSecond)
+   {
+      if (mStall)
+      {
+         mEntered = 1;
+         mGate.acquire();
+         mGate.release();
+      }
+      return TRUE;
+   }
+
+private:
+   OsBSem mGate;
+};
+
+// Task that signals the media task's frame ticker a number of times, the way
+// a device callback or a fallback timer does, and records when it is done.
+class MpTickerFloodTask : public OsTask
+{
+public:
+   MpTickerFloodTask(OsNotification* pTicker, int count)
+   : OsTask("MpTickerFlood-%d")
+   , mDone(0)
+   , mpTicker(pTicker)
+   , mCount(count)
+   {}
+
+   virtual ~MpTickerFloodTask() { waitUntilShutDown(); }
+
+   virtual int run(void* pArg)
+   {
+      for (int i = 0; i < mCount; i++)
+      {
+         mpTicker->signal(0);
+      }
+      mDone = 1;
+      return 0;
+   }
+
+   volatile int mDone;
+
+private:
+   OsNotification* mpTicker;
+   int mCount;
+};
 
 /**
  * Unittest for MpMediaTask
@@ -36,6 +111,7 @@ class MpMediaTaskTest : public SIPX_UNIT_BASE_CLASS
     CPPUNIT_TEST(testStartAndStopFlowGraph);
     CPPUNIT_TEST(testTimeLimitAndTimeout);
     CPPUNIT_TEST(testMultipleManagedAndUnmanagedFlowgraph);
+    CPPUNIT_TEST(testTickerNeverBlocksOnFullQueue);
     CPPUNIT_TEST_SUITE_END();
 
 /// Number of frames in one frame
@@ -468,6 +544,88 @@ public:
 
         delete pFlowGraph1;
         delete pFlowGraph2;
+    }
+
+    // A frame tick must never wait for room in the media task's queue.
+    // Found as a deadlock on 2026-11-30 (Bluetooth bench): the output
+    // device manager held its write lock while MpodWinMM::enableDevice
+    // stopped the fallback MMTimer synchronously; the timer callback was
+    // blocked posting a frame tick to the full media queue (100 messages on
+    // Windows); the media task was blocked on the manager's lock. Here the
+    // media task is stalled inside a frame and the ticker is signaled three
+    // times the queue capacity: every signal must return, and once the media
+    // task runs again no signal-pool message may be left in use.
+    void testTickerNeverBlocksOnFullQueue()
+    {
+        // Rebuild the media task with a signal pool larger than its queue
+        // (hard limit 4 x 64 messages), as in a full sipXtapi instance.
+        CPPUNIT_ASSERT(mpShutdown() == OS_SUCCESS);
+        CPPUNIT_ASSERT(mpStartUp(TEST_SAMPLES_PER_SEC, TEST_SAMPLES_PER_FRAME,
+                                 6*10, NULL, sNumCodecPaths, sCodecPaths)
+                       == OS_SUCCESS);
+        mpMediaTask = MpMediaTask::createMediaTask(64);
+        CPPUNIT_ASSERT(mpMediaTask != NULL);
+
+        MpFlowGraphBase* pFlowGraph =
+           new MpFlowGraphBase(TEST_SAMPLES_PER_FRAME, TEST_SAMPLES_PER_SEC);
+        MpStallResource* pStall = new MpStallResource("Stall");
+        CPPUNIT_ASSERT(pFlowGraph->addResource(*pStall) == OS_SUCCESS);
+        CPPUNIT_ASSERT(mpMediaTask->manageFlowGraph(*pFlowGraph) == OS_SUCCESS);
+        CPPUNIT_ASSERT(mpMediaTask->startFlowGraph(*pFlowGraph) == OS_SUCCESS);
+
+        // Stall the media task inside a frame.
+        for (int i = 0; i < 40 && !pStall->mEntered; i++)
+        {
+           MpMediaTask::signalFrameStart(OsTime(100));
+           OsTask::delay(50);
+        }
+        UtlBoolean stalled = (pStall->mEntered != 0);
+
+        int droppedBefore = MpMediaTask::numFrameStartsDropped();
+        MpTickerFloodTask* pFlood =
+           new MpTickerFloodTask(mpMediaTask->getTickerNotification(), 300);
+        UtlBoolean started = pFlood->start();
+        for (int i = 0; i < 100 && started && !pFlood->mDone; i++)
+        {
+           OsTask::delay(50);
+        }
+        UtlBoolean floodReturned = (pFlood->mDone != 0);
+        int dropped = MpMediaTask::numFrameStartsDropped() - droppedBefore;
+
+        // Let the media task go before asserting anything, so a failure
+        // cannot leave it (or the flood task) blocked.
+        pStall->open();
+        for (int i = 0; i < 100 && started && !pFlood->mDone; i++)
+        {
+           OsTask::delay(50);
+        }
+        OsTask::delay(1000);    // let the media task drain its queue
+        int inUse = MpMediaTask::numFrameStartMsgsInUse();
+
+        mpMediaTask->stopFlowGraph(*pFlowGraph);
+        mpMediaTask->unmanageFlowGraph(*pFlowGraph);
+        MpMediaTask::signalFrameStart(OsTime(100));
+        OsTask::delay(100);
+        delete pFlood;
+        delete pFlowGraph;
+
+        char msg[256];
+        CPPUNIT_ASSERT_MESSAGE("media task never reached the stalling resource",
+                               stalled);
+        CPPUNIT_ASSERT(started);
+        CPPUNIT_ASSERT_MESSAGE(
+           "a frame tick waited for room in the full media queue: a thread "
+           "that stops the frame clock under a lock the media task needs "
+           "would deadlock",
+           floodReturned);
+        snprintf(msg, sizeof(msg),
+                 "expected frame starts to be dropped while the media task "
+                 "was stalled; dropped %d of 300", dropped);
+        CPPUNIT_ASSERT_MESSAGE(msg, dropped > 0);
+        snprintf(msg, sizeof(msg),
+                 "%d frame-start messages still taken from the pool after the "
+                 "media task drained: failed posts lose pool messages", inUse);
+        CPPUNIT_ASSERT_MESSAGE(msg, inUse <= 1);
     }
 
 protected:

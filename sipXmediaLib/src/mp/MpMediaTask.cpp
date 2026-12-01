@@ -1,5 +1,5 @@
 //  
-// Copyright (C) 2006-2020 SIPez LLC.  All rights reserved.
+// Copyright (C) 2006-2026 SIPez LLC.  All rights reserved.
 //
 // Copyright (C) 2004-2007 SIPfoundry Inc.
 // Licensed by SIPfoundry under the LGPL license.
@@ -285,6 +285,9 @@ OsStatus MpMediaTask::signalFrameStart(const OsTime &timeout)
          else
          {
              sSignalStartsNotQueued++;
+             // The queue did not take the message: return it to the pool.
+             // Otherwise every failed post loses one pool message for good.
+             pMsg->releaseMsg();
          }
 
       }
@@ -1110,26 +1113,62 @@ UtlBoolean MpMediaTask::isManagedFlowGraph(MpFlowGraphBase* pFlowGraph)
 void MpMediaTask::flowgraphTickerCallback(const intptr_t userData,
                                           const intptr_t eventData)
 {
-   OsStatus result = MpMediaTask::signalFrameStart();
-   if (result == OS_LIMIT_REACHED)
+   // Never wait here. This runs on whatever thread drives the frame clock:
+   // a device callback thread or a driver's fallback MMTimer callback. If
+   // it waited for room in a full media queue, a thread that stops that
+   // clock while holding a lock the media task needs (MpodWinMM::enableDevice
+   // stops its fallback timer synchronously under the output device
+   // manager's write lock, and the media task takes that lock to push a
+   // frame) would deadlock with it. A full queue means the media task is
+   // already behind; dropping this frame start loses nothing it could still
+   // process.
+   static int sDroppedInEpisode = 0;
+   OsStatus result =
+      MpMediaTask::signalFrameStart(OsTime(OsTime::NO_WAIT_TIME));
+   if (result == OS_LIMIT_REACHED || result == OS_WAIT_TIMEOUT)
    {
-      // OS_LIMIT_REACHED is returned when there are no more free messages
-      // in the pool. This means that MediaTask is blocked for too long and
-      // does not process messages and return them to pool. This is a normal
-      // situation when you hit breakpoint during debugging, but in production
-      // this is NOT normal and should be fixed.
+      // OS_LIMIT_REACHED: no free message in the pool; OS_WAIT_TIMEOUT: the
+      // queue is full. Either way the media task is not keeping up (a
+      // debugger breakpoint, or something blocking it).
+      sDroppedInEpisode++;
       if (mIsBlockingReported == FALSE)
       {
          OsSysLog::add(FAC_MP, PRI_ERR,
-                       "Something is blocking MediaTask for too long!");
+                       "MpMediaTask is not keeping up (%s); dropping frame "
+                       "starts until it catches up",
+                       result == OS_LIMIT_REACHED ? "signal pool exhausted"
+                                                  : "queue full");
          MpMediaTask::mIsBlockingReported = TRUE;
       }
    }
    else
    {
       assert(result == OS_SUCCESS);
+      if (mIsBlockingReported)
+      {
+         OsSysLog::add(FAC_MP, PRI_WARNING,
+                       "MpMediaTask caught up after %d dropped frame starts "
+                       "(%d dropped since start)",
+                       sDroppedInEpisode, numFrameStartsDropped());
+      }
+      sDroppedInEpisode = 0;
       mIsBlockingReported = FALSE;
    }
+}
+
+int MpMediaTask::numFrameStartsDropped(void)
+{
+   return sSignalStartsMissed + sSignalStartsNotQueued;
+}
+
+int MpMediaTask::numFrameStartMsgsInUse(void)
+{
+   OsLock lock(sLock);
+   if (spInstance == NULL || spInstance->mpSignalMsgPool == NULL)
+   {
+      return 0;
+   }
+   return spInstance->mpSignalMsgPool->getNoInUse();
 }
 
 /* ============================ FUNCTIONS ================================= */

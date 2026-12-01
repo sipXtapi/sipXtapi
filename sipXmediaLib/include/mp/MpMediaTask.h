@@ -1,5 +1,5 @@
 //  
-// Copyright (C) 2006-2021 SIPez LLC.  All rights reserved.
+// Copyright (C) 2006-2026 SIPez LLC.  All rights reserved.
 //
 // Copyright (C) 2004-2006 SIPfoundry Inc.
 // Licensed by SIPfoundry under the LGPL license.
@@ -288,6 +288,14 @@ public:
 
      /// Returns pointer to pool of reusable buffer messages
    OsMsgPool* getBufferMsgPool(void) const;
+
+     /// Number of frame starts that could not be queued to the media task
+     /// since process start (pool exhausted or queue full).
+   static int numFrameStartsDropped(void);
+
+     /// Number of frame-start messages currently taken from the signal pool
+     /// (queued or being processed). For tests and diagnostics.
+   static int numFrameStartMsgsInUse(void);
 
      /// @brief Get OsNotification to signal for the next frame processing
      /// interval start.
