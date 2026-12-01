@@ -726,6 +726,18 @@ SIPXTAPI_API SIPX_RESULT sipxUnInitialize(SIPX_INST hInst,
 
     if (pInst)
     {
+        if (bForceShutdown)
+        {
+            // End what the application left open, the way it would itself,
+            // so that no call keeps running against the managers deleted
+            // below: destroy the conferences and calls (connected calls are
+            // hung up with BYE) and remove the lines. The wait below gives
+            // them time to finish.
+            sipxConferenceDestroyAll(hInst) ;
+            sipxCallDestroyInstanceCalls(hInst) ;
+            sipxLineRemoveAll(hInst) ;
+        }
+
         // Verify that all calls are torn down and that no lines
         // are present.
 
@@ -765,6 +777,20 @@ SIPXTAPI_API SIPX_RESULT sipxUnInitialize(SIPX_INST hInst,
         if ( bForceShutdown || ((nCalls == 0) && (nConferences == 0) && 
                 (nLines == 0) && (nCallManagerCalls == 0)) )
         {
+            if (nCallManagerCalls != 0)
+            {
+                // Destroyed above but not gone in time: their call tasks
+                // may keep running after the call manager is deleted.
+                UtlRscCount::quarantine("sipX calls still in the call manager",
+                    nCallManagerCalls, 0,
+                    "forced sipxUnInitialize: not gone 2.5 s after "
+                    "sipxCallDestroy; their call tasks may keep running",
+                    true) ;
+            }
+            // Nothing in the global handle maps may point at this instance
+            // once it is freed below.
+            sipxSweepInstanceHandles(hInst) ;
+
 #ifdef VOICE_ENGINE
             sipxDestroyLocalAudioConnection(pInst) ;
 #endif            

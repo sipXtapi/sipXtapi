@@ -1,5 +1,5 @@
 //  
-// Copyright (C) 2006 SIPez LLC. 
+// Copyright (C) 2006-2026 SIPez LLC. 
 // Licensed to SIPfoundry under a Contributor Agreement. 
 //
 // Copyright (C) 2004-2006 SIPfoundry Inc.
@@ -430,10 +430,26 @@ void sipxEnableListeners() ;
  */
 void sipxCallDestroyAll(const SIPX_INST hInst) ;
 
-/** 
- * Remove/Destroy all Conferences
+/**
+ * Destroy this instance's conferences (and so their calls).
  */
 void sipxConferenceDestroyAll(const SIPX_INST hInst) ;
+
+/**
+ * Destroy every call of this instance with sipxCallDestroy, as an
+ * application would: a connected call is hung up (BYE). No events are
+ * simulated; the real DESTROYED events follow.
+ */
+void sipxCallDestroyInstanceCalls(const SIPX_INST hInst) ;
+
+/**
+ * Remove from the call, conference, line, info, publish and subscribe
+ * handle maps every entry that still belongs to this instance, with one
+ * QUARANTINE line each; the entry's data is left allocated. Called by
+ * sipxUnInitialize before the instance is freed, so that no handle is left
+ * pointing at freed memory.
+ */
+void sipxSweepInstanceHandles(const SIPX_INST hInst) ;
 
 /** 
  * Remove/Destroy all Lines

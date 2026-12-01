@@ -1,5 +1,5 @@
 //  
-// Copyright (C) 2006-2012 SIPez LLC.   All rights reserved.
+// Copyright (C) 2006-2026 SIPez LLC.   All rights reserved.
 //
 // Copyright (C) 2004-2006 SIPfoundry Inc.
 // Licensed by SIPfoundry under the LGPL license.
@@ -27,6 +27,8 @@
 #include "utl/UtlVoidPtr.h"
 #include "utl/UtlString.h"
 #include "utl/UtlDListIterator.h"
+#include "utl/UtlSList.h"
+#include "utl/UtlRscTrace.h"
 #include "os/OsLock.h"
 #include "tapi/sipXtapi.h"
 #include "tapi/sipXtapiEvents.h"
@@ -154,30 +156,166 @@ void sipxCallDestroyAll(const SIPX_INST hInst)
 }
 
 
-// Remove/Destroy all Conferences
-void sipxConferenceDestroyAll(const SIPX_INST hInst) 
+// The handles in pMap whose data belongs to pInst, collected under the
+// map's locks. The caller acts on them after the locks are released: the
+// destroy functions change the map.
+static void sipxCollectInstanceHandles(SipXHandleMap* pMap,
+                                       OsMutex* pAccessLock,
+                                       SIPX_INSTANCE_DATA* (*instanceOf)(const void*),
+                                       const SIPX_INSTANCE_DATA* pInst,
+                                       UtlSList& handles)
 {
-    // Take global lock while modifing list
-    gpConfAccessLock->acquire();
-    gpConfHandleMap->lock() ;
-
-    UtlHashMapIterator pubIter(*gpConfHandleMap);
-    UtlInt* pKey ;
-    UtlVoidPtr* pValue ;
-    SIPX_CONF hConf ;
-        
-    while ((pKey = (UtlInt*) pubIter()))
+    if (pAccessLock)
     {
-        pValue = (UtlVoidPtr*) gpConfHandleMap->findValue(pKey) ;
-        hConf = (SIPX_CONF) pValue->getValue();
-        if (hConf)
+        pAccessLock->acquire();
+    }
+    pMap->lock() ;
+    UtlHashMapIterator iter(*pMap);
+    UtlInt* pKey ;
+    while ((pKey = (UtlInt*) iter()))
+    {
+        UtlVoidPtr* pValue = (UtlVoidPtr*) pMap->findValue(pKey) ;
+        const void* pData = pValue ? pValue->getValue() : NULL ;
+        if (pData && instanceOf(pData) == pInst)
         {
-            sipxConferenceDestroy(hConf) ;
+            handles.append(new UtlInt(pKey->getValue())) ;
         }
     }
+    pMap->unlock() ;
+    if (pAccessLock)
+    {
+        pAccessLock->release();
+    }
+}
 
-    gpConfHandleMap->unlock() ;
-    gpConfAccessLock->release();
+static SIPX_INSTANCE_DATA* sipxCallInstance(const void* p)
+{
+    return ((const SIPX_CALL_DATA*) p)->pInst ;
+}
+
+static SIPX_INSTANCE_DATA* sipxConfInstance(const void* p)
+{
+    return ((const SIPX_CONF_DATA*) p)->pInst ;
+}
+
+static SIPX_INSTANCE_DATA* sipxLineInstance(const void* p)
+{
+    return ((const SIPX_LINE_DATA*) p)->pInst ;
+}
+
+static SIPX_INSTANCE_DATA* sipxInfoInstance(const void* p)
+{
+    return ((const SIPX_INFO_DATA*) p)->pInst ;
+}
+
+static SIPX_INSTANCE_DATA* sipxPublishInstance(const void* p)
+{
+    return ((const SIPX_PUBLISH_DATA*) p)->pInst ;
+}
+
+static SIPX_INSTANCE_DATA* sipxSubscriptionInstance(const void* p)
+{
+    return ((const SIPX_SUBSCRIPTION_DATA*) p)->pInst ;
+}
+
+// Destroy this instance's conferences. (This used to walk every instance's
+// conferences, took the map's data pointer for the handle, and destroyed
+// while iterating the map it changed.)
+void sipxConferenceDestroyAll(const SIPX_INST hInst)
+{
+    UtlSList handles ;
+    sipxCollectInstanceHandles(gpConfHandleMap, gpConfAccessLock,
+                               sipxConfInstance,
+                               (const SIPX_INSTANCE_DATA*) hInst, handles) ;
+    UtlInt* pHandle ;
+    while ((pHandle = (UtlInt*) handles.get()))
+    {
+        sipxConferenceDestroy((SIPX_CONF) pHandle->getValue()) ;
+        delete pHandle ;
+    }
+}
+
+
+// Destroy every call of this instance with sipxCallDestroy.
+void sipxCallDestroyInstanceCalls(const SIPX_INST hInst)
+{
+    UtlSList handles ;
+    sipxCollectInstanceHandles(gpCallHandleMap, gpCallAccessLock,
+                               sipxCallInstance,
+                               (const SIPX_INSTANCE_DATA*) hInst, handles) ;
+    UtlInt* pHandle ;
+    while ((pHandle = (UtlInt*) handles.get()))
+    {
+        SIPX_CALL hCall = (SIPX_CALL) pHandle->getValue() ;
+        sipxCallDestroy(hCall) ;
+        delete pHandle ;
+    }
+}
+
+
+// Remove what is still in pMap for pInst; see sipxSweepInstanceHandles.
+static void sipxSweepHandleMap(SipXHandleMap* pMap,
+                               OsMutex* pAccessLock,
+                               SIPX_INSTANCE_DATA* (*instanceOf)(const void*),
+                               const char* kind,
+                               long dataBytes,
+                               const SIPX_INSTANCE_DATA* pInst)
+{
+    UtlSList handles ;
+    sipxCollectInstanceHandles(pMap, pAccessLock, instanceOf, pInst, handles) ;
+    UtlInt* pHandle ;
+    while ((pHandle = (UtlInt*) handles.get()))
+    {
+        int handle = (int) pHandle->getValue() ;
+        delete pHandle ;
+
+        if (pAccessLock)
+        {
+            pAccessLock->acquire();
+        }
+        const void* pRemoved = pMap->removeHandle((SIPXHANDLE) handle) ;
+        if (pAccessLock)
+        {
+            pAccessLock->release();
+        }
+
+        char what[128] ;
+        snprintf(what, sizeof(what), "sipX %s handle %d", kind, handle) ;
+        if (pRemoved)
+        {
+            // Not freed: another thread may still be using the data.
+            UtlRscCount::quarantine(what, 1, dataBytes,
+                "forced sipxUnInitialize: still open after the instance's "
+                "calls, conferences and lines were destroyed; removed from "
+                "the handle map, data left allocated", false) ;
+        }
+        else
+        {
+            UtlRscCount::quarantine(what, 1, dataBytes,
+                "forced sipxUnInitialize: handle still referenced, could not "
+                "be removed; it still points at the instance being freed",
+                true) ;
+        }
+    }
+}
+
+
+// Remove every handle still belonging to this instance from the maps.
+void sipxSweepInstanceHandles(const SIPX_INST hInst)
+{
+    const SIPX_INSTANCE_DATA* pInst = (const SIPX_INSTANCE_DATA*) hInst ;
+    sipxSweepHandleMap(gpCallHandleMap, gpCallAccessLock, sipxCallInstance,
+                       "call", (long) sizeof(SIPX_CALL_DATA), pInst) ;
+    sipxSweepHandleMap(gpConfHandleMap, gpConfAccessLock, sipxConfInstance,
+                       "conference", (long) sizeof(SIPX_CONF_DATA), pInst) ;
+    sipxSweepHandleMap(gpLineHandleMap, gpLineAccessLock, sipxLineInstance,
+                       "line", (long) sizeof(SIPX_LINE_DATA), pInst) ;
+    sipxSweepHandleMap(gpInfoHandleMap, gpInfoAccessLock, sipxInfoInstance,
+                       "info", (long) sizeof(SIPX_INFO_DATA), pInst) ;
+    sipxSweepHandleMap(gpPubHandleMap, NULL, sipxPublishInstance,
+                       "publisher", (long) sizeof(SIPX_PUBLISH_DATA), pInst) ;
+    sipxSweepHandleMap(gpSubHandleMap, NULL, sipxSubscriptionInstance,
+                       "subscription", (long) sizeof(SIPX_SUBSCRIPTION_DATA), pInst) ;
 }
 
 
