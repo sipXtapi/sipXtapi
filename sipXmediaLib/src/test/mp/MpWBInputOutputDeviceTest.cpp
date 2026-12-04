@@ -1,5 +1,5 @@
 //  
-// Copyright (C) 2007-2021 SIPez LLC.   All rights reserved.
+// Copyright (C) 2007-2026 SIPez LLC.   All rights reserved.
 // Licensed to SIPfoundry under a Contributor Agreement. 
 //
 // Copyright (C) 2007-2008 SIPfoundry Inc.
@@ -124,6 +124,152 @@ public:
 
    }
 
+   // Whether the platform's default speaker, and if needInput the default
+   // microphone, can be enabled. Both tests need real devices; without them
+   // every enable fails and nothing the tests check can happen. Builds and
+   // removes its own managers and media task.
+   UtlBoolean defaultDevicesUsable(UtlBoolean needInput)
+   {
+      MpInputDeviceManager* pInMgr = NULL;
+      MpOutputDeviceManager* pOutMgr = NULL;
+      MpFlowGraphBase* pFlowgraph = NULL;
+      MpMediaTask* pMediaTask = NULL;
+      setupWBMediaTask(8000, 80, pInMgr, pOutMgr, pFlowgraph, pMediaTask);
+
+      UtlBoolean usable = TRUE;
+
+      OUTPUT_DRIVER* pSpkrOutDrv = new OUTPUT_DRIVER(OUTPUT_DRIVER_CONSTRUCTOR_PARAMS);
+      MpOutputDeviceHandle spkrDevHnd = pOutMgr->addDevice(pSpkrOutDrv);
+      if (spkrDevHnd > 0 && pOutMgr->enableDevice(spkrDevHnd) == OS_SUCCESS)
+      {
+         pOutMgr->disableDevice(spkrDevHnd);
+      }
+      else
+      {
+         usable = FALSE;
+      }
+      if (spkrDevHnd > 0)
+      {
+         pOutMgr->removeDevice(spkrDevHnd);
+      }
+      if (!pSpkrOutDrv->lastDisableEscaped())
+      {
+         delete pSpkrOutDrv;
+      }
+
+      if (needInput)
+      {
+         INPUT_DRIVER* pMicInDrv =
+            new INPUT_DRIVER(INPUT_DRIVER_CONSTRUCTOR_PARAMS(*pInMgr));
+         MpInputDeviceHandle micDevHnd = pInMgr->addDevice(*pMicInDrv);
+         if (micDevHnd > 0 && pInMgr->enableDevice(micDevHnd) == OS_SUCCESS)
+         {
+            pInMgr->disableDevice(micDevHnd);
+         }
+         else
+         {
+            usable = FALSE;
+         }
+         if (micDevHnd > 0)
+         {
+            pInMgr->removeDevice(micDevHnd);
+         }
+         if (!pMicInDrv->lastDisableEscaped())
+         {
+            delete pMicInDrv;
+         }
+      }
+
+      CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, mpShutdown());
+      delete pFlowgraph;
+      delete pInMgr;
+      delete pOutMgr;
+      return usable;
+   }
+
+   // Take every notification queued on disp and check that each of the
+   // numResources resources named in resources[] sent exactly the expected
+   // types, in order. Order is checked per resource only: resources playing
+   // at the same time interleave in an order that depends on buffer lengths
+   // and timing. A notification from any other resource, or any other kind
+   // of message, fails the check. A failed receive never touches a message.
+   // The failure messages list every notification received (type and
+   // originating resource), so an unexpected one is identified by the run.
+   void checkNotifications(OsMsgDispatcher& disp,
+                           const MpResNotificationMsg::RNMsgType expected[],
+                           int numExpected,
+                           const char* const resources[],
+                           int numResources,
+                           const char* where)
+   {
+      const int maxGot = 16;
+      int gotTypes[maxGot];
+      UtlString gotFrom[maxGot];
+      int numGot = 0;
+      UtlString got;
+      OsMsg* pMsg = NULL;
+      while (numGot < maxGot &&
+             disp.receive(pMsg, OsTime(10)) == OS_SUCCESS &&
+             pMsg != NULL)
+      {
+         char one[128];
+         if (pMsg->getMsgType() == OsMsg::MP_RES_NOTF_MSG)
+         {
+            MpResNotificationMsg* pNotf = (MpResNotificationMsg*)pMsg;
+            gotTypes[numGot] = pNotf->getMsg();
+            gotFrom[numGot] = pNotf->getOriginatingResourceName();
+            snprintf(one, sizeof(one), " [type %d from '%s']",
+                     gotTypes[numGot], gotFrom[numGot].data());
+         }
+         else
+         {
+            gotTypes[numGot] = -1;
+            snprintf(one, sizeof(one), " [OsMsg type %d subtype %d]",
+                     pMsg->getMsgType(), pMsg->getMsgSubType());
+         }
+         got.append(one);
+         numGot++;
+         pMsg->releaseMsg();
+         pMsg = NULL;
+      }
+
+      UtlString expectedStr;
+      for (int i = 0; i < numExpected; i++)
+      {
+         char one[16];
+         snprintf(one, sizeof(one), " %d", (int)expected[i]);
+         expectedStr.append(one);
+      }
+
+      char msg[1024];
+      snprintf(msg, sizeof(msg),
+               "%s: expected types%s from each of %d resource(s), "
+               "received %d:%s",
+               where, expectedStr.data(), numResources, numGot,
+               numGot > 0 ? got.data() : " none");
+      CPPUNIT_ASSERT_MESSAGE(msg, numGot == numExpected * numResources);
+
+      // Each resource's own notifications, in arrival order, must be exactly
+      // the expected sequence.
+      for (int r = 0; r < numResources; r++)
+      {
+         int seen = 0;
+         UtlBoolean inOrder = TRUE;
+         for (int i = 0; i < numGot; i++)
+         {
+            if (gotTypes[i] != -1 && gotFrom[i] == resources[r])
+            {
+               if (seen >= numExpected || gotTypes[i] != (int)expected[seen])
+               {
+                  inOrder = FALSE;
+               }
+               seen++;
+            }
+         }
+         CPPUNIT_ASSERT_MESSAGE(msg, inOrder && seen == numExpected);
+      }
+   }
+
    // Caller owns pFlowgraph.
    void setupWBMediaTask(unsigned sampleRate, unsigned samplesPerFrame,
                          MpInputDeviceManager*& pInMgr,
@@ -243,6 +389,11 @@ public:
    // test, giving various values for sample rates.
    void testInputOutputWB()
    {
+      if (!defaultDevicesUsable(TRUE))
+      {
+         SIPX_TEST_SKIP("default audio input or output device cannot be enabled");
+      }
+
       printf("For this test, please plug in a male minijack-to-male minijack "
              "cable from your default sound card's speaker output to it's mic "
              "input.\n");
@@ -267,6 +418,11 @@ public:
 
    void testMixerWB()
    {
+      if (!defaultDevicesUsable(FALSE))
+      {
+         SIPX_TEST_SKIP("default audio output device cannot be enabled");
+      }
+
       int i;
       for(i = 0; i < sNumRates; i++)
       {
@@ -498,23 +654,24 @@ public:
                                                    0, FALSE, NULL));
 
       int maxPlayLoops = (toneDurationMS * numFreqs)/100 + 50;
-      for(i = 0; i < maxPlayLoops && notfDisp.numMsgs() < 2; i++)
+      // A buffer that plays to its end sends STARTED, FINISHED, then STOPPED
+      // (MprFromFile auto-stops after finishing). Wait for all three.
+      const MpResNotificationMsg::RNMsgType expectedNotfs[] = {
+         MpResNotificationMsg::MPRNM_FROMFILE_STARTED,
+         MpResNotificationMsg::MPRNM_FROMFILE_FINISHED,
+         MpResNotificationMsg::MPRNM_FROMFILE_STOPPED
+      };
+      const int numExpectedNotfs = 3;
+      const char* const resources[] = { "FromFile" };
+      for(i = 0; i < maxPlayLoops && notfDisp.numMsgs() < numExpectedNotfs; i++)
       {
          OsTask::delay(100);
       }
-      
-      OsMsg* pMsg;
-      CPPUNIT_ASSERT_EQUAL(2, notfDisp.numMsgs());
-      CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, notfDisp.receive((OsMsg*&)pMsg, OsTime(10)));
-      CPPUNIT_ASSERT_EQUAL(MpResNotificationMsg::MPRNM_FROMFILE_STARTED, 
-         (MpResNotificationMsg::RNMsgType)((MpResNotificationMsg*)pMsg)->getMsg());
-      pMsg->releaseMsg();
-      pMsg = NULL;
-      CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, notfDisp.receive((OsMsg*&)pMsg, OsTime(10)));
-      CPPUNIT_ASSERT_EQUAL(MpResNotificationMsg::MPRNM_FROMFILE_FINISHED, 
-         (MpResNotificationMsg::RNMsgType)((MpResNotificationMsg*)pMsg)->getMsg());
-      pMsg->releaseMsg();
-      pMsg = NULL;
+
+      char where[64];
+      snprintf(where, sizeof(where), "playback at %u Hz", sampleRate);
+      checkNotifications(notfDisp, expectedNotfs, numExpectedNotfs,
+                         resources, 1, where);
 
       // Shutdown the test.
 
@@ -641,7 +798,19 @@ public:
 
          // Delay until tones are finished playing, adding in an extra five
          // seconds if the notifications are late.
-         int notfsToExpect = 4;
+         // Each buffer sends STARTED, FINISHED, then STOPPED (MprFromFile
+         // auto-stops after finishing). The two buffers interleave in an
+         // order that depends on their lengths, so order is checked per
+         // resource.
+         const MpResNotificationMsg::RNMsgType expectedNotfs[] = {
+            MpResNotificationMsg::MPRNM_FROMFILE_STARTED,
+            MpResNotificationMsg::MPRNM_FROMFILE_FINISHED,
+            MpResNotificationMsg::MPRNM_FROMFILE_STOPPED
+         };
+         const int numExpectedNotfs = 3;
+         const char* const resources[] = { "FromFile-1", "FromFile-2" };
+         const int numResources = 2;
+         int notfsToExpect = numExpectedNotfs * numResources;
          size_t maxPlayLoops = mixer_buffers_lenms/100 + 50;
          size_t i;
          for(i = 0; i < maxPlayLoops && notfDisp.numMsgs() < notfsToExpect; i++)
@@ -650,20 +819,10 @@ public:
          }
 
          // Now grab the actual messages out of the queue.
-         OsMsg* pMsg;
-         CPPUNIT_ASSERT_EQUAL(notfsToExpect, notfDisp.numMsgs());
-         CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, notfDisp.receive((OsMsg*&)pMsg, OsTime(10)));
-         CPPUNIT_ASSERT_EQUAL(MpResNotificationMsg::MPRNM_FROMFILE_STARTED, 
-                              (MpResNotificationMsg::RNMsgType)((MpResNotificationMsg*)pMsg)->getMsg());
-         CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, notfDisp.receive((OsMsg*&)pMsg, OsTime(10)));
-         CPPUNIT_ASSERT_EQUAL(MpResNotificationMsg::MPRNM_FROMFILE_STARTED, 
-                              (MpResNotificationMsg::RNMsgType)((MpResNotificationMsg*)pMsg)->getMsg());
-         CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, notfDisp.receive((OsMsg*&)pMsg, OsTime(10)));
-         CPPUNIT_ASSERT_EQUAL(MpResNotificationMsg::MPRNM_FROMFILE_FINISHED, 
-                              (MpResNotificationMsg::RNMsgType)((MpResNotificationMsg*)pMsg)->getMsg());
-         CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, notfDisp.receive((OsMsg*&)pMsg, OsTime(10)));
-         CPPUNIT_ASSERT_EQUAL(MpResNotificationMsg::MPRNM_FROMFILE_FINISHED, 
-                              (MpResNotificationMsg::RNMsgType)((MpResNotificationMsg*)pMsg)->getMsg());
+         char where[64];
+         snprintf(where, sizeof(where), "mixer at %u Hz", sampleRate);
+         checkNotifications(notfDisp, expectedNotfs, numExpectedNotfs,
+                            resources, numResources, where);
 #ifdef USE_CCPUNIT_EXCEPTIONS
       } catch(CppUnit::Exception& e) {
          // Shutdown the test.
