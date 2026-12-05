@@ -1161,6 +1161,11 @@ int MpMediaTask::numFrameStartsDropped(void)
    return sSignalStartsMissed + sSignalStartsNotQueued;
 }
 
+int MpMediaTask::numFrameStartsSignaled(void)
+{
+   return sSignalStartsQueued + sSignalStartsMissed + sSignalStartsNotQueued;
+}
+
 int MpMediaTask::numFrameStartMsgsInUse(void)
 {
    OsLock lock(sLock);

@@ -293,6 +293,10 @@ public:
      /// since process start (pool exhausted or queue full).
    static int numFrameStartsDropped(void);
 
+     /// Number of frame starts signaled since process start, whether queued
+     /// or dropped: the media task's tick count. For tests and diagnostics.
+   static int numFrameStartsSignaled(void);
+
      /// Number of frame-start messages currently taken from the signal pool
      /// (queued or being processed). For tests and diagnostics.
    static int numFrameStartMsgsInUse(void);

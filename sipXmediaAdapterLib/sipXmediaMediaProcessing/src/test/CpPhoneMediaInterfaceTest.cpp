@@ -1,5 +1,5 @@
 // 
-// Copyright (C) 2005-2017 SIPez LLC.  All rights reserved.
+// Copyright (C) 2005-2026 SIPez LLC.  All rights reserved.
 //
 // Copyright (C) 2005-2009 SIPfoundry Inc.
 // Licensed by SIPfoundry under the LGPL license.
@@ -27,6 +27,8 @@
 #include <os/OsMsgDispatcher.h>
 #include <mp/MpResourceTopology.h>
 #include <mp/MprVoiceActivityNotifier.h>
+#include <mp/MpMediaTask.h>
+#include <mi/CpMediaInterfaceFactoryImpl.h>
 #include "sine_330hz_16b_8k_signed.h"
 #include "sine_530hz_16b_8k_signed.h"
 
@@ -108,6 +110,7 @@ class CpPhoneMediaInterfaceTest : public SIPX_UNIT_BASE_CLASS
     CPPUNIT_TEST(testThreeGraphs);
     CPPUNIT_TEST(testStreamNotifications);
     CPPUNIT_TEST(testVoiceNotifications);
+    CPPUNIT_TEST(testFallbackTimerHandOff);
     CPPUNIT_TEST_SUITE_END();
 
     public:
@@ -3598,6 +3601,103 @@ class CpPhoneMediaInterfaceTest : public SIPX_UNIT_BASE_CLASS
         }
         delete[] codecArray2;
     };
+
+    // Media task frame ticks counted over periodMs.
+    int ticksIn(int periodMs)
+    {
+        int before = MpMediaTask::numFrameStartsSignaled();
+        OsTask::delay(periodMs);
+        return MpMediaTask::numFrameStartsSignaled() - before;
+    }
+
+    // Exactly one source of frame ticks at all times: the output device, or
+    // the factory's fallback timer when no output device can provide them.
+    // Found 2026-12-04 by a Bluetooth soak: the factory started with an
+    // output device it could not enable and fell back to the timer; a later
+    // output device selection left the timer running beside the device
+    // (frame ticks from two sources), and factory teardown with output
+    // devices present never stopped it, so after the media task was shut
+    // down the timer called into a destroyed object and the process
+    // aborted (_purecall on WinMM's timer thread). A failed output switch
+    // also left nothing ticking at all.
+    void testFallbackTimerHandOff()
+    {
+        if (!sUseLocalAudioDevices)
+        {
+            SIPX_TEST_SKIP("no output audio device");
+        }
+        UtlSList deviceList;
+        CpMediaInterfaceFactory::getOutputDeviceList(deviceList);
+        UtlString* pFirst = (UtlString*)deviceList.first();
+        if (pFirst == NULL)
+        {
+            SIPX_TEST_SKIP("no output audio device");
+        }
+        UtlString realDevice(*pFirst);
+        deviceList.destroyAll();
+
+        // Default 10 ms frames: 100 ticks a second. Allow jitter, and
+        // devices that deliver in bursts, but not double rate or none.
+        const int periodMs = 2000;
+        const int expected = periodMs / 10;
+        const int low = expected / 2;
+        const int high = (expected * 3) / 2;
+        char msg[256];
+
+        // Rebuild the factory with an output device that cannot be enabled,
+        // so it starts on the fallback timer.
+        sipxDestroyMediaFactoryFactory();
+        mpMediaFactory = sipXmediaFactoryFactory(NULL, FRAME_SIZE_MS,
+                                                 mFlowgraphSampleRate, mDeviceSampleRate,
+                                                 TRUE, "", "No Such Output Device (test)");
+        CPPUNIT_ASSERT(mpMediaFactory != NULL);
+        CpMediaInterfaceFactoryImpl* pImpl = mpMediaFactory->getFactoryImplementation();
+
+        int ticks = ticksIn(periodMs);
+        snprintf(msg, sizeof(msg),
+                 "fallback timer only: %d ticks in %d ms, expected %d-%d",
+                 ticks, periodMs, low, high);
+        printf("%s\n", msg);
+        CPPUNIT_ASSERT_MESSAGE(msg, ticks >= low && ticks <= high);
+
+        // A real output device takes over: the timer must be retired.
+        if (pImpl->setSpeakerDevice(realDevice) != OS_SUCCESS)
+        {
+            SIPX_TEST_SKIP("first output device cannot be enabled");
+        }
+        ticks = ticksIn(periodMs);
+        snprintf(msg, sizeof(msg),
+                 "output device '%s' took over: %d ticks in %d ms, expected "
+                 "%d-%d (about double means the timer still ticks too)",
+                 realDevice.data(), ticks, periodMs, low, high);
+        printf("%s\n", msg);
+        CPPUNIT_ASSERT_MESSAGE(msg, ticks >= low && ticks <= high);
+
+        // A switch to a device that cannot be enabled: the media task must
+        // keep ticking, on the timer.
+        pImpl->setSpeakerDevice("No Such Output Device (test 2)");
+        ticks = ticksIn(periodMs);
+        snprintf(msg, sizeof(msg),
+                 "after a failed output switch: %d ticks in %d ms, expected "
+                 "%d-%d (0 means every flowgraph stopped)",
+                 ticks, periodMs, low, high);
+        printf("%s\n", msg);
+        CPPUNIT_ASSERT_MESSAGE(msg, ticks >= low && ticks <= high);
+
+        // Tear down with the timer running and output devices present. A
+        // timer left running aborts the process within a frame or two of
+        // the media task shutting down, so stay alive a while after it.
+        sipxDestroyMediaFactoryFactory();
+        mpMediaFactory = NULL;
+        OsTask::delay(2000);
+        printf("survived factory teardown with the fallback timer running\n");
+
+        // A normal factory again, for tearDown.
+        mpMediaFactory = sipXmediaFactoryFactory(NULL, FRAME_SIZE_MS,
+                                                 mFlowgraphSampleRate, mDeviceSampleRate,
+                                                 sUseLocalAudioDevices);
+        CPPUNIT_ASSERT(mpMediaFactory != NULL);
+    }
 };
 
 CPPUNIT_TEST_SUITE_REGISTRATION(CpPhoneMediaInterfaceTest);
