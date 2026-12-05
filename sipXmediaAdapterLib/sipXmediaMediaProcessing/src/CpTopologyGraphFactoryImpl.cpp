@@ -317,9 +317,7 @@ CpTopologyGraphFactoryImpl::CpTopologyGraphFactoryImpl(OsConfigDb* pConfigDb,
           delete sinkDevice;
 
           // Use multimedia timer as a source of media task ticks.
-          mpMediaTaskTicker = MpMMTimer::create(MpMMTimer::Notification);
-          mpMediaTaskTicker->setNotification(pTickerNotf);
-          mpMediaTaskTicker->run(mFrameSizeMs*1000);
+          startTimerTicker("output device could not be enabled at startup");
        }
 #else // USE_DEVICE_ADD_HACK ][
        assert(!"Can't use local audio without USE_DEVICE_ADD_HACK defined!");
@@ -329,9 +327,7 @@ CpTopologyGraphFactoryImpl::CpTopologyGraphFactoryImpl(OsConfigDb* pConfigDb,
     {
        // Use multimedia timer as a source of media task ticks.
        OsSysLog::add(FAC_CP, PRI_INFO, "CpTopologyGraphFactoryImpl: disabling local audio");
-       mpMediaTaskTicker = MpMMTimer::create(MpMMTimer::Notification);
-       mpMediaTaskTicker->setNotification(pTickerNotf);
-       mpMediaTaskTicker->run(mFrameSizeMs*1000);
+       startTimerTicker("local audio disabled");
     }
 
     mpInitialResourceTopology = buildDefaultInitialResourceTopology();
@@ -368,6 +364,12 @@ CpTopologyGraphFactoryImpl::~CpTopologyGraphFactoryImpl()
     OsSysLog::add(FAC_CP, PRI_DEBUG,
                   "CpTopologyGraphFactoryImpl::~CpTopologyGraphFactoryImpl");
 
+   // Stop the fallback timer first, whatever else happens below. It signals
+   // the media task's ticker notification, and the media task is shut down
+   // after this factory is gone: a timer left running then calls into a
+   // destroyed object (abort in _purecall on WinMM's timer thread).
+   retireTimerTicker("factory teardown");
+
    if (mIsLocalAudioEnabled)
    {
 #ifdef USE_DEVICE_ADD_HACK // [
@@ -394,23 +396,11 @@ CpTopologyGraphFactoryImpl::~CpTopologyGraphFactoryImpl()
 
       // Free output device driver
       int outDevicesRemoved = mpOutputDeviceManager->removeAllDevices();
-
-      if(outDevicesRemoved)
-      {
-      }
-      else
-      {
-         delete mpMediaTaskTicker;
-         mpMediaTaskTicker = NULL;
-      }
+      // Local varible just for debugging purposes
+      SIPX_UNUSED(outDevicesRemoved);
 #else // USE_DEVICE_ADD_HACK ][
       assert(!"Can't use local audio without USE_DEVICE_ADD_HACK defined!");
 #endif // USE_DEVICE_ADD_HACK ]
-   }
-   else
-   {
-      delete mpMediaTaskTicker;
-      mpMediaTaskTicker = NULL;
    }
 
    // Free factory and topologies.
@@ -521,6 +511,48 @@ CpTopologyGraphFactoryImpl::createMediaInterface(const char* publicAddress,
     return(pIf);
 }
 
+void CpTopologyGraphFactoryImpl::startTimerTicker(const char* reason)
+{
+    if (mpMediaTaskTicker != NULL)
+    {
+        return;
+    }
+    MpMediaTask* pMediaTask = MpMediaTask::getMediaTask();
+    if (pMediaTask == NULL)
+    {
+        OsSysLog::add(FAC_CP, PRI_ERR,
+            "CpTopologyGraphFactoryImpl::startTimerTicker no media task (%s)",
+            reason);
+        return;
+    }
+    mpMediaTaskTicker = MpMMTimer::create(MpMMTimer::Notification);
+    if (mpMediaTaskTicker == NULL)
+    {
+        OsSysLog::add(FAC_CP, PRI_CRIT,
+            "CpTopologyGraphFactoryImpl::startTimerTicker could not create "
+            "the timer (%s); no media task ticker active", reason);
+        return;
+    }
+    mpMediaTaskTicker->setNotification(pMediaTask->getTickerNotification());
+    OsStatus runStatus = mpMediaTaskTicker->run(mFrameSizeMs*1000);
+    OsSysLog::add(FAC_CP, runStatus == OS_SUCCESS ? PRI_NOTICE : PRI_CRIT,
+        "CpTopologyGraphFactoryImpl: media task ticks from the fallback "
+        "timer (%s), run returned: %d", reason, runStatus);
+}
+
+void CpTopologyGraphFactoryImpl::retireTimerTicker(const char* reason)
+{
+    if (mpMediaTaskTicker == NULL)
+    {
+        return;
+    }
+    mpMediaTaskTicker->stop();
+    delete mpMediaTaskTicker;
+    mpMediaTaskTicker = NULL;
+    OsSysLog::add(FAC_CP, PRI_NOTICE,
+        "CpTopologyGraphFactoryImpl: fallback timer retired (%s)", reason);
+}
+
 OsStatus CpTopologyGraphFactoryImpl::setSpeakerDevice(const UtlString& device) 
 {
     // See if the device already is setup
@@ -581,46 +613,44 @@ OsStatus CpTopologyGraphFactoryImpl::setSpeakerDevice(const UtlString& device)
             "CpTopologyGraphFactoryImpl::setSpeakerDevice enableDevice id: %d (%s) returned: %d",
             deviceId, device.data(), status);
 
-        // It is possible that we had no output device enabled previously and were using the
-        // MpMMTimer as the media task ticker.  If that is the case we should first be disabling
-        // the timer as the ticker, then enabling the new output device as the ticker.  Then
-        // deleting the MpMMTimer.
-        if(mpMediaTaskTicker)
+        if (status == OS_SUCCESS)
         {
-            OsSysLog::add(FAC_MP, PRI_ERR,
-                          "CpTopologyGraphFactoryImpl::setSpeakerDevice(%s) enabling new output device as ticker when we have timer as a ticker",
-                         device.data());
-        }
-
-        // TODO: SHould only do this if one enabled device is not already the clock.
-        // if(mDefaultToOutputDevice <= MP_INVALID_OUTPUT_DEVICE_HANDLE && 
-        //      mDefaultToOutputDevice != device Id &&
-        //      !mpOutputDeviceManager->isDeviceEnabled(mDefaultToOutputDevice))
-        // The device is the clock for the media task frameprocessing.
-        OsNotification* processFrameNotifier = MpMediaTask::getMediaTask()->getTickerNotification();
-        status = mpOutputDeviceManager->setFlowgraphTickerSource(deviceId,
-                                                                 processFrameNotifier);
-        
-    }
-    else
-    {
-        // TODO Re-arrange above if statement into 2 nested ifs so we do not have to do this if twice
-        if(deviceId > MP_INVALID_OUTPUT_DEVICE_HANDLE)
-        {
-           // If the device is already enabled, no need to set the process frame notifier
+            // The device is the clock for the media task frame processing.
+            // Make it the ticker first, then retire the fallback timer if
+            // one was running: ticks never stop, and they come from two
+            // sources only for the length of the timer's stop() call.
+            OsNotification* processFrameNotifier = MpMediaTask::getMediaTask()->getTickerNotification();
+            status = mpOutputDeviceManager->setFlowgraphTickerSource(deviceId,
+                                                                     processFrameNotifier);
+            if (status == OS_SUCCESS)
+            {
+                retireTimerTicker("an output device provides the ticks");
+            }
+            else
+            {
+                OsSysLog::add(FAC_CP, PRI_ERR,
+                    "CpTopologyGraphFactoryImpl::setSpeakerDevice(%s) "
+                    "setFlowgraphTickerSource returned: %d",
+                    device.data(), status);
+                startTimerTicker("output device could not be made the ticker");
+            }
         }
         else
         {
-           // TODO This is a bad situation that needs to be fixed.  We have just disabled all
-           // of the output devices, but the one to be enabled is invalid.  We should create
-           // a MpMMTimer and make it the flowgraph ticker or the media task will be stopped and
-           // no media task or flowgraph operations will be processed, things will hang or
-           // timeout, general badness will happen.
-           OsSysLog::add(FAC_MP, PRI_CRIT,
-                         "CpTopologyGraphFactoryImpl::setSpeakerDevice(%s) output device not enabled, no media task ticker active",
-                         device.data());
+            // The other output devices were disabled above, so nothing
+            // would tick and every flowgraph would stop. Keep the media
+            // task going on the timer until a device can be enabled. The
+            // failed device is not made the ticker.
+            startTimerTicker("output device could not be enabled");
         }
     }
+    else if (deviceId <= MP_INVALID_OUTPUT_DEVICE_HANDLE)
+    {
+        // No such device, and the other output devices were disabled
+        // above: keep the media task going on the timer.
+        startTimerTicker("no usable output device");
+    }
+    // Otherwise the device is already enabled and already the ticker.
 
     // Set the default device ID to use for the local output path in the flowgraph
     mDefaultToOutputDevice = deviceId;

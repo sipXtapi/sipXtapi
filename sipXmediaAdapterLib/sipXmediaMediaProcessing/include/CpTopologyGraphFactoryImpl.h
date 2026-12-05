@@ -229,6 +229,16 @@ protected:
      /// Add local input and local output connections to topology
    static void addLocalConnectionTopology(MpResourceTopology* resourceTopology);
 
+     /// Make sure the media task keeps getting frame ticks from the
+     /// fallback multimedia timer, starting it if it is not running.
+     /// Used when no output device is providing ticks.
+   void startTimerTicker(const char* reason);
+
+     /// Stop and delete the fallback multimedia timer, if it is running.
+     /// Used once an output device provides the ticks, and at teardown.
+     /// The stop is synchronous: no tick arrives after this returns.
+   void retireTimerTicker(const char* reason);
+
 /* //////////////////////////// PRIVATE /////////////////////////////////// */
 private:
 
