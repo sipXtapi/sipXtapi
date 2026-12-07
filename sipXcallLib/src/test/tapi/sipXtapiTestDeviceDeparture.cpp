@@ -279,8 +279,9 @@ static void benchRecreateInstance(SIPX_INST& hInst, int sipPort, int tlsPort,
 
 /// Media events counted from the raw event stream of one instance, for
 /// the bench tests and the soak. Raw counting (not EventValidator) makes
-/// the counts independent of which instance KNOWN DEFECT 1 delivers a
-/// device notification to, and of the validator's look-ahead.
+/// the counts independent of which instance a device notification is
+/// delivered to (only the most recently created media interface gets it),
+/// and of the validator's look-ahead.
 struct SoakCounters
 {
    volatile long inputNotPresent;
@@ -306,13 +307,99 @@ static bool SIPX_CALLING_CONVENTION soakEventCounter(SIPX_EVENT_CATEGORY categor
    return true;
 }
 
+/// Random number generator for the soak's random mode. Not rand(), for
+/// two reasons:
+///  - rand() has one state for the whole C runtime, and sipX calls it
+///    too (SIP tags, call IDs, nonces), and on Windows OsTaskWnt calls
+///    srand() each time a task starts. Every such call would shift the
+///    soak's sequence, so the same seed would not give the same delays
+///    twice and a failing cycle could not be replayed.
+///  - rand() differs between C runtimes (MSVC and glibc give different
+///    sequences, and MSVC's range is only 0-32767), so a seed from one
+///    build would mean nothing on another.
+/// This is xorshift32, seeded through the murmur3 32-bit finalizer. It
+/// gives the same sequence on every compiler and nothing else touches it.
+/// unsigned int is 32 bits on every platform sipX builds for.
+class SoakRandom
+{
+public:
+   explicit SoakRandom(unsigned int seed)
+   : mState(mix(seed))
+   {
+      if (mState == 0)
+      {
+         mState = 0x6D2B79F5u;   // xorshift must not start at zero
+      }
+   }
+
+   static unsigned int mix(unsigned int h)
+   {
+      h ^= h >> 16;
+      h *= 0x85EBCA6Bu;
+      h ^= h >> 13;
+      h *= 0xC2B2AE35u;
+      h ^= h >> 16;
+      return h;
+   }
+
+   unsigned int next()
+   {
+      unsigned int x = mState;
+      x ^= x << 13;
+      x ^= x >> 17;
+      x ^= x << 5;
+      mState = x;
+      return x;
+   }
+
+   /// Map a drawn number to lo..hi inclusive.
+   static int range(unsigned int r, int lo, int hi)
+   {
+      return lo + (int)(r % (unsigned int)(hi - lo + 1));
+   }
+
+private:
+   unsigned int mState;
+};
+
+/// Each cycle's seed comes from the master seed and the cycle number
+/// only, so one cycle's plan can be replayed without running the cycles
+/// before it.
+static unsigned int soakCycleSeed(unsigned int masterSeed, int cycle)
+{
+   return SoakRandom::mix(masterSeed ^ SoakRandom::mix((unsigned int)cycle + 0x9E3779B9u));
+}
+
+/// Wait until untilMs after trigEnd, checking the departure counters
+/// every 10 ms. The first time a notification is seen is recorded in
+/// firstNotifMs (ms after trigEnd); it stays -1 if none is seen.
+static void soakWaitUntil(unsigned long trigEnd, unsigned long untilMs,
+                          const SoakCounters& a, const SoakCounters& b,
+                          long& firstNotifMs)
+{
+   for (;;)
+   {
+      unsigned long now = benchNowMs();
+      if (firstNotifMs < 0 && a.inputNotPresent + b.inputNotPresent > 0)
+      {
+         firstNotifMs = (long)(now - trigEnd);
+      }
+      if (now - trigEnd >= untilMs)
+      {
+         break;
+      }
+      OsTask::delay(10);
+   }
+}
+
 // ---------------------------------------------------------------- tests
 
 // Path 1: the device departs mid-call and the app hangs up. Asserts the
 // departure notification reaches the application, then the normal
-// hang-up sequence on both sides. KNOWN DEFECT 1: the notification reaches
-// only the most recently created media interface (the called instance
-// here), so the calling-side assertion fails until dispatch is fixed.
+// hang-up sequence on both sides. Known limitation: the notification
+// reaches only the most recently created media interface (the called
+// instance here), so the calling-side assertion fails until dispatch is
+// fixed.
 // The hang-up comes from the called call: in this two-instance setup only
 // its flowgraph captures from the microphone, so it is the call using the
 // device, as in the customer's application. A precondition checks that.
@@ -331,7 +418,8 @@ void sipXtapiTestSuite::testDeviceDepartureThenHangup()
       }
       // Reselect the output every iteration so each starts from the same
       // state: after a departure the output stays on the fallback timer
-      // until it is reselected (KNOWN DEFECT 4).
+      // until it is reselected (known limitation: the output device is not
+      // re-enabled when it returns).
       if (!benchSelectOutputDevice(g_hInst, outMatch, chosenOut))
       {
          CPPUNIT_ASSERT_MESSAGE("bench device not selectable as call output device", 0);
@@ -391,7 +479,7 @@ void sipXtapiTestSuite::testDeviceDepartureThenHangup()
 
       // The contract: the application that selected the device is told it
       // is gone.
-      // KNOWN DEFECT 1 (phase 2): device notifications go only to the head
+      // Known limitation: device notifications go only to the head
       // of the device manager's dispatcher list, which is the most recently
       // created media interface in the process. Here that is the called
       // instance's call (created on the incoming INVITE), so the calling
@@ -401,10 +489,10 @@ void sipXtapiTestSuite::testDeviceDepartureThenHangup()
       bool bRC = validatorCalling.waitForMediaEvent(MEDIA_INPUT_DEVICE_NOT_PRESENT,
                     MEDIA_CAUSE_DEVICE_UNAVAILABLE, MEDIA_TYPE_AUDIO, false, 10);
       printf("bench iteration %d: INPUT_DEVICE_NOT_PRESENT %s after %lu ms\n",
-             it, bRC ? "received" : "MISSING (KNOWN DEFECT 1)", benchNowMs() - t0);
+             it, bRC ? "received" : "MISSING (notifications reach only the newest media interface)", benchNowMs() - t0);
       fflush(stdout);
-      CPPUNIT_ASSERT_MESSAGE("KNOWN DEFECT 1: no MEDIA_INPUT_DEVICE_NOT_PRESENT on calling instance within 10 s", bRC);
-      // KNOWN DEFECT 1 applies to the output notification too: it goes to
+      CPPUNIT_ASSERT_MESSAGE("known limitation, notifications reach only the newest media interface: no MEDIA_INPUT_DEVICE_NOT_PRESENT on calling instance within 10 s", bRC);
+      // The same limitation applies to the output notification: it goes to
       // the called instance. Consume it here if it ever comes; do not
       // require it.
       validatorCalling.waitForMediaEvent(MEDIA_OUTPUT_DEVICE_NOT_PRESENT,
@@ -420,8 +508,8 @@ void sipXtapiTestSuite::testDeviceDepartureThenHangup()
              it, calledIn ? "yes" : "no", calledOut ? "yes" : "no");
       fflush(stdout);
 
-      // One input notification per departure, wherever it lands (KNOWN
-      // DEFECT 1 decides which instance). Drain and count any further
+      // One input notification per departure, wherever it lands (the
+      // newest media interface gets it). Drain and count any further
       // ones still queued on either side.
       int extraIn = 0;
       while (extraIn < 64 && validatorCalled.waitForMediaEvent(MEDIA_INPUT_DEVICE_NOT_PRESENT,
@@ -518,7 +606,8 @@ void sipXtapiTestSuite::testDeviceDepartureThenUninitialize()
       }
       // Reselect the output every iteration so each starts from the same
       // state: after a departure the output stays on the fallback timer
-      // until it is reselected (KNOWN DEFECT 4).
+      // until it is reselected (known limitation: the output device is not
+      // re-enabled when it returns).
       if (!benchSelectOutputDevice(g_hInst, outMatch, chosenOut))
       {
          CPPUNIT_ASSERT_MESSAGE("bench device not selectable as call output device", 0);
@@ -545,9 +634,10 @@ void sipXtapiTestSuite::testDeviceDepartureThenUninitialize()
          }
       }
 
-      // Fresh line URIs every iteration: a forced uninitialize leaves the
-      // dead instance's line in the global map (KNOWN DEFECT 2), where it
-      // would capture the events of a later line with the same URI.
+      // Fresh line URIs every iteration: a forced uninitialize used to leave
+      // the dead instance's line in the global map (fixed), where it would
+      // capture the events of a later line with the same URI. Kept as a
+      // guard.
       char callingUri[64];
       char calledUri[64];
       snprintf(callingUri, sizeof(callingUri), "sip:uninitcalling%d@127.0.0.1:8000", it);
@@ -638,7 +728,7 @@ void sipXtapiTestSuite::testDeviceDepartureThenUninitialize()
       }
 
       // Reconnect before re-creating: sipXtapi copies the device list once,
-      // in sipxInitialize (KNOWN DEFECT 3), so an instance created while the
+      // in sipxInitialize (known limitation), so an instance created while the
       // device is gone never sees it.
       CPPUNIT_ASSERT_EQUAL_MESSAGE("bench connect failed", 0, benchTrigger("connect", line));
       benchRecreateInstance(g_hInst2, 9100, 9101, 9050, HINST2_ADDRESS);
@@ -675,8 +765,8 @@ void sipXtapiTestSuite::testDeviceReturnRecovery()
          return;
       }
       // Reselecting the output by the same name is the app-side recovery
-      // for KNOWN DEFECT 4 (output stays on the fallback timer after the
-      // device returns until it is reselected).
+      // for a known limitation (output stays on the fallback timer after
+      // the device returns until it is reselected).
       if (!benchSelectOutputDevice(g_hInst, outMatch, chosenOut))
       {
          CPPUNIT_ASSERT_MESSAGE("bench device not re-selectable as output after return", 0);
@@ -811,6 +901,32 @@ static int benchSampleField(const UtlString& sample, const char* key)
 // SIPX_SOAK_NO_DEPARTURE=1 runs every cycle without the departure, as a
 // control for what the departure itself adds.
 //
+// Random mode (SIPX_SOAK_RANDOM=1, or SIPX_SOAK_SEED set) varies the
+// timing to look for races the fixed timing cannot reach. In fixed mode
+// every operation runs at least 2 s after the departure was reported;
+// in random mode the operation is timed from the departure trigger, so
+// it can land while Windows is still removing the device.
+//   SIPX_SOAK_SEED=n          master seed (decimal or 0x hex); without it
+//                             one is made from the clock. Logged either
+//                             way.
+//   SIPX_SOAK_REPLAY_CYCLE=n  every cycle runs cycle n's plan (needs the
+//                             seed). Repeats the plan, not the hardware
+//                             timing around it.
+// Each cycle draws, in this order, from its own seed:
+//   outcome                  hang-up, uninit or idle
+//   setup                    call up to departure, 2000-5000 ms
+//   band                     0: 0-300 ms, 1: 300-1500 ms, 2: 1500-5000 ms
+//   departure to operation   within the band, from the trigger's return
+//   return gap               device back to the next step, 0-3000 ms
+// The departure is always triggered without waiting for the removal.
+// Every draw, planned and actual delay, and the measured trigger and
+// notification times go on the cycle's line in the results file.
+// Notification rule mid-call: exactly one if it arrived before the
+// operation started; zero or one (recorded) if the operation came first,
+// since tearing the call down first can correctly mean nothing is told;
+// more than one is always a hard failure. The fixed-timing soak still
+// requires exactly one within 10 s on every mid-call cycle.
+//
 // Each cycle rotates the outcome, and the device always returns:
 //   0  hang-up:  departure mid-call, the called call hangs up
 //   1  uninit:   departure mid-call, forced sipxUnInitialize of the
@@ -820,12 +936,12 @@ static int benchSampleField(const UtlString& sample, const char* key)
 //               customer's application), then a full restart: the calling
 //               instance (call up) and the idle g_hInst3/4 are
 //               uninitialized too, which destroys the media factory and
-//               the media task, and all four are re-created. Flowgraphs
-//               leaked by KNOWN DEFECT 8 therefore stop each cycle instead
-//               of piling up; the memory they hold shows in the trend.
+//               the media task, and all four are re-created. Any
+//               flowgraph a forced uninitialize left behind (a leak since
+//               fixed) therefore stops each cycle instead of piling up.
 //   2  idle:     departure with no call up
-// Departures alternate post-removal and in-flight; offsets come from
-// bench.conf. Hard failures stop the run: a CRIT log line (escape,
+// In fixed mode departures alternate post-removal and in-flight, and
+// offsets come from bench.conf. Hard failures stop the run: a CRIT log line (escape,
 // retire, stuck worker), any sipxUnInitialize failing or taking 10 s, a
 // hang-up not completing within 10 s, a departure mid-call not reported
 // exactly once, no microphone energy on the called call (media not
@@ -857,6 +973,21 @@ void sipXtapiTestSuite::testDeviceDepartureSoak()
    const char* noDepEnv = getenv("SIPX_SOAK_NO_DEPARTURE");
    const bool noDeparture = (noDepEnv && atoi(noDepEnv) != 0);
    int pid = (int)OsProcess::getCurrentPID();
+   const char* randomEnv = getenv("SIPX_SOAK_RANDOM");
+   const char* seedEnv = getenv("SIPX_SOAK_SEED");
+   const char* replayEnv = getenv("SIPX_SOAK_REPLAY_CYCLE");
+   const bool randomMode = (randomEnv && atoi(randomEnv) != 0) || seedEnv || replayEnv;
+   const int replayCycle = replayEnv ? atoi(replayEnv) : -1;
+   CPPUNIT_ASSERT_MESSAGE("SIPX_SOAK_REPLAY_CYCLE needs SIPX_SOAK_SEED",
+                          !(replayEnv && !seedEnv));
+   if (replayEnv && !seedEnv)
+   {
+      fclose(results);
+      return;
+   }
+   unsigned int masterSeed = seedEnv
+      ? (unsigned int)strtoul(seedEnv, NULL, 0)
+      : (unsigned int)benchNowMs() ^ ((unsigned int)pid * 2654435761u);
    char statePath[128];
    snprintf(statePath, sizeof(statePath), "/tmp/sipx_soak_%d.state", pid);
 
@@ -878,6 +1009,16 @@ void sipXtapiTestSuite::testDeviceDepartureSoak()
    fprintf(results, "soak start: %d cycles, pid %d, input match '%s', output match '%s', log %s, uninit %s, departures %s\n",
            cycles, pid, match.data(), outMatch.data(), logPath,
            uninitCalled ? "called" : "calling", noDeparture ? "off" : "on");
+   if (randomMode)
+   {
+      fprintf(results, "random mode: seed 0x%08x (%u)%s", masterSeed, masterSeed,
+              seedEnv ? "" : " from the clock");
+      if (replayCycle >= 0)
+      {
+         fprintf(results, ", every cycle replays cycle %d's plan", replayCycle);
+      }
+      fprintf(results, "\n");
+   }
    fprintf(results, "baseline rc %d %s\n", rc, sample.data());
    fflush(results);
    CPPUNIT_ASSERT_EQUAL_MESSAGE("soak sampler failed at baseline", 0, rc);
@@ -896,6 +1037,14 @@ void sipXtapiTestSuite::testDeviceDepartureSoak()
    // one at the end (the whole soak, per completed cycle). Report only.
    UtlRscSnapshot rscStart;
    UtlRscSnapshot rscPrev;
+   // Random mode tallies for the end of the run: mid-call cycles by where
+   // the notification fell (before the operation, after it, none), and by
+   // band.
+   static const char* bandName[] = { "0-300", "300-1500", "1500-5000" };
+   int notifBefore = 0;
+   int notifAfter = 0;
+   int notifNone = 0;
+   int bandCount[3] = { 0, 0, 0 };
 
    for (int cycle = 0; cycle < cycles && !stopReason; cycle++)
    {
@@ -904,6 +1053,46 @@ void sipXtapiTestSuite::testDeviceDepartureSoak()
       int offset = benchOffsetMs(offsets, pass);
       int nowait = pass % 2;
       unsigned long cycleStart = benchNowMs();
+
+      // This cycle's timing plan. Fixed mode: 2.5 s of call before the
+      // departure, the bench.conf offset after the notification has
+      // settled, no return gap.
+      int setupPlan = 2500;
+      int band = -1;
+      int depOpPlan = 0;
+      int retGapPlan = 0;
+      unsigned int planSeed = 0;
+      unsigned int rVariant = 0;
+      unsigned int rSetup = 0;
+      unsigned int rBand = 0;
+      unsigned int rDepOp = 0;
+      unsigned int rRetGap = 0;
+      if (randomMode)
+      {
+         planSeed = soakCycleSeed(masterSeed, replayCycle >= 0 ? replayCycle : cycle);
+         SoakRandom rng(planSeed);
+         rVariant = rng.next();
+         rSetup = rng.next();
+         rBand = rng.next();
+         rDepOp = rng.next();
+         rRetGap = rng.next();
+         variant = SoakRandom::range(rVariant, 0, 2);
+         setupPlan = SoakRandom::range(rSetup, 2000, 5000);
+         band = SoakRandom::range(rBand, 0, 2);
+         static const int bandLo[] = { 0, 300, 1500 };
+         static const int bandHi[] = { 300, 1500, 5000 };
+         depOpPlan = SoakRandom::range(rDepOp, bandLo[band], bandHi[band]);
+         retGapPlan = SoakRandom::range(rRetGap, 0, 3000);
+         offset = -1;     // not used in random mode
+         nowait = 1;      // always race the removal
+      }
+      unsigned long setupActual = 0;
+      unsigned long trigMs = 0;
+      unsigned long trigEnd = 0;
+      unsigned long depOpActual = 0;
+      unsigned long retGapActual = 0;
+      long firstNotifMs = -1;
+      UtlBoolean notifBeforeOp = FALSE;
       long notif = -1;
       long micCalling = -1;
       long micCalled = -1;
@@ -922,9 +1111,9 @@ void sipXtapiTestSuite::testDeviceDepartureSoak()
       SIPX_LINE hCallingLine = SIPX_LINE_NULL;
       SIPX_CALL hCalledCall = SIPX_CALL_NULL;
       SIPX_LINE hCalledLine = SIPX_LINE_NULL;
-      // Fresh line URIs every cycle: after a forced uninitialize the dead
-      // instance's line stays in the global map (KNOWN DEFECT 2) and would
-      // capture the events of a line with the same URI.
+      // Fresh line URIs every cycle: a forced uninitialize used to leave
+      // the dead instance's line in the global map (fixed), where it would
+      // capture the events of a line with the same URI. Kept as a guard.
       char callingUri[64];
       snprintf(callingUri, sizeof(callingUri), "sip:soak%d@127.0.0.1:8000", cycle);
       char calledUri[64];
@@ -966,7 +1155,10 @@ void sipXtapiTestSuite::testDeviceDepartureSoak()
                                                    &validatorCalling) == SIPX_RESULT_SUCCESS);
          calledValidating = (sipxEventListenerAdd(g_hInst2, UniversalEventValidatorCallback,
                                                   &validatorCalled) == SIPX_RESULT_SUCCESS);
-         OsTask::delay(2500);
+         // At least 2 s: one mic energy event per 1000 ms, with margin.
+         unsigned long t0 = benchNowMs();
+         OsTask::delay(setupPlan);
+         setupActual = benchNowMs() - t0;
          // Only the called call's flowgraph captures from the microphone
          // (the calling call posts speaker energy, never mic energy), so
          // media from the device shows up there.
@@ -978,23 +1170,38 @@ void sipXtapiTestSuite::testDeviceDepartureSoak()
          }
       }
 
-      // Departure, and the application told exactly once.
+      // Departure. Fixed mode: wait for the notification and require it
+      // exactly once before the operation. Random mode, mid-call: wait
+      // only the planned time from the trigger, noting whether the
+      // notification has come; the rule is applied after the operation.
       if (!stopReason && !noDeparture)
       {
+         unsigned long t0 = benchNowMs();
          rc = benchTrigger(nowait ? "disconnect nowait" : "disconnect", line);
+         trigEnd = benchNowMs();
+         trigMs = trigEnd - t0;
          if (rc != 0)
          {
             stopReason = "bench disconnect failed";
             benchFailure = TRUE;
          }
+         else if (randomMode && variant != 2)
+         {
+            departed = TRUE;
+            soakWaitUntil(trigEnd, (unsigned long)depOpPlan, callingCount, calledCount,
+                          firstNotifMs);
+            depOpActual = benchNowMs() - trigEnd;
+            notifBeforeOp = (firstNotifMs >= 0);
+         }
          else
          {
             departed = TRUE;
-            for (int waited = 0;
-                 waited < 10000 && callingCount.inputNotPresent + calledCount.inputNotPresent == 0;
-                 waited += 100)
+            // Up to 10 s for the first notification, timed by the clock.
+            soakWaitUntil(trigEnd, 0, callingCount, calledCount, firstNotifMs);
+            while (firstNotifMs < 0 && benchNowMs() - trigEnd < 10000)
             {
-               OsTask::delay(100);
+               OsTask::delay(10);
+               soakWaitUntil(trigEnd, 0, callingCount, calledCount, firstNotifMs);
             }
             // Duplicates follow within milliseconds; give them time to show.
             OsTask::delay(2000);
@@ -1009,7 +1216,7 @@ void sipXtapiTestSuite::testDeviceDepartureSoak()
          }
       }
 
-      if (!stopReason && variant != 2)
+      if (!stopReason && variant != 2 && !randomMode)
       {
          OsTask::delay(offset);
       }
@@ -1036,7 +1243,7 @@ void sipXtapiTestSuite::testDeviceDepartureSoak()
          }
       }
 
-      //utcome: forced uninitialize with the call up, then a full restart
+      // Outcome: forced uninitialize with the call up, then a full restart
       // (see the comment above the test). The device owner, by default the
       // called instance, goes first; then the instance with the other call
       // up (a forced uninitialize sends no BYE, so that call is still up
@@ -1082,6 +1289,41 @@ void sipXtapiTestSuite::testDeviceDepartureSoak()
          }
       }
 
+      // Random mode, mid-call: the notification rule, applied after the
+      // operation. After a hang-up the counters are still listening, so
+      // keep watching 2 s for a late notification or duplicates; after a
+      // forced uninitialize the instances and their listeners are gone.
+      const char* notifWhen = "-";
+      if (randomMode && departed && variant != 2)
+      {
+         if (variant == 0 && !stopReason)
+         {
+            soakWaitUntil(trigEnd, (benchNowMs() - trigEnd) + 2000, callingCount, calledCount,
+                          firstNotifMs);
+         }
+         notif = callingCount.inputNotPresent + calledCount.inputNotPresent;
+         notifWhen = notifBeforeOp ? "before" : (notif > 0 ? "after" : "none");
+         if (notifBeforeOp)
+         {
+            notifBefore++;
+         }
+         else if (notif > 0)
+         {
+            notifAfter++;
+         }
+         else
+         {
+            notifNone++;
+         }
+         bandCount[band]++;
+         // Seen before the operation means at least one, so the only way
+         // to break "exactly one" there is a duplicate.
+         if (notif > 1 && !stopReason)
+         {
+            stopReason = "departure mid-call reported more than once";
+         }
+      }
+
       // Clean up this cycle's listeners and lines, whatever happened.
       if (callingValidating)
       {
@@ -1109,7 +1351,7 @@ void sipXtapiTestSuite::testDeviceDepartureSoak()
       }
 
       // Return. Reconnect before re-creating: sipXtapi copies the device
-      // list once, in sipxInitialize (KNOWN DEFECT 3).
+      // list once, in sipxInitialize (known limitation).
       if (departed)
       {
          rc = benchTrigger("connect", line);
@@ -1117,6 +1359,15 @@ void sipXtapiTestSuite::testDeviceDepartureSoak()
          {
             stopReason = "bench connect failed";
             benchFailure = TRUE;
+         }
+         else if (rc == 0 && randomMode)
+         {
+            // The device is back and streaming; vary how soon the
+            // instances are re-created (or the next cycle starts) while
+            // Windows is still announcing its arrival.
+            unsigned long t0 = benchNowMs();
+            OsTask::delay(retGapPlan);
+            retGapActual = benchNowMs() - t0;
          }
       }
       if (restarted)
@@ -1147,10 +1398,26 @@ void sipXtapiTestSuite::testDeviceDepartureSoak()
          stopReason = "flowgraph still running between cycles (left by an earlier cycle)";
       }
 
-      fprintf(results, "cycle %d %s %s offset %d notif %ld mic_calling %ld mic_called %ld op_ms %lu cycle_ms %lu %s%s%s\n",
+      // Random mode: everything needed to replay and read this cycle,
+      // as plan/actual pairs: the cycle's seed, each number drawn and what
+      // it became, the trigger's own time, and when the notification came
+      // (ms after the trigger returned; -1 for none).
+      char randomFields[512];
+      randomFields[0] = '\0';
+      if (randomMode)
+      {
+         snprintf(randomFields, sizeof(randomFields),
+                  " seed 0x%08x r_outcome %u r_setup %u setup_ms %d/%lu r_band %u band %d(%s)"
+                  " r_dep_op %u dep_op_ms %d/%lu r_ret_gap %u ret_gap_ms %d/%lu"
+                  " trig_ms %lu notif_ms %ld notif_when %s",
+                  planSeed, rVariant, rSetup, setupPlan, setupActual, rBand, band,
+                  bandName[band], rDepOp, depOpPlan, depOpActual, rRetGap, retGapPlan,
+                  retGapActual, trigMs, firstNotifMs, notifWhen);
+      }
+      fprintf(results, "cycle %d %s %s offset %d notif %ld mic_calling %ld mic_called %ld op_ms %lu cycle_ms %lu %s%s%s%s\n",
               cycle, variantName[variant], nowait ? "in-flight" : "post-removal", offset,
               notif, micCalling, micCalled, opMs, benchNowMs() - cycleStart, sample.data(),
-              stopReason ? " STOP: " : "", stopReason ? stopReason : "");
+              randomFields, stopReason ? " STOP: " : "", stopReason ? stopReason : "");
       {
          UtlRscSnapshot rscNow;
          char rscLabel[64];
@@ -1161,9 +1428,18 @@ void sipXtapiTestSuite::testDeviceDepartureSoak()
          rscPrev.take();
       }
       fflush(results);
-      printf("soak cycle %d %s: notif %ld mic_called %ld op_ms %lu%s%s\n",
-             cycle, variantName[variant], notif, micCalled, opMs,
-             stopReason ? " STOP: " : "", stopReason ? stopReason : "");
+      if (randomMode)
+      {
+         printf("soak cycle %d %s: seed 0x%08x band %d dep_op_ms %lu notif %ld (%s) mic_called %ld op_ms %lu%s%s\n",
+                cycle, variantName[variant], planSeed, band, depOpActual, notif, notifWhen,
+                micCalled, opMs, stopReason ? " STOP: " : "", stopReason ? stopReason : "");
+      }
+      else
+      {
+         printf("soak cycle %d %s: notif %ld mic_called %ld op_ms %lu%s%s\n",
+                cycle, variantName[variant], notif, micCalled, opMs,
+                stopReason ? " STOP: " : "", stopReason ? stopReason : "");
+      }
       fflush(stdout);
       if (!stopReason)
       {
@@ -1181,6 +1457,13 @@ void sipXtapiTestSuite::testDeviceDepartureSoak()
       UtlString rscLine;
       rscEnd.formatDelta(rscStart, "soak total", rscLine, done);
       fprintf(results, "%s\n", rscLine.data());
+   }
+   if (randomMode)
+   {
+      fprintf(results, "random mode: seed 0x%08x; mid-call cycles by notification: before op %d,"
+              " after op %d, none %d; by band: %s %d, %s %d, %s %d\n",
+              masterSeed, notifBefore, notifAfter, notifNone,
+              bandName[0], bandCount[0], bandName[1], bandCount[1], bandName[2], bandCount[2]);
    }
    fprintf(results, "soak end: %d of %d cycles completed in %lu s; %s%s\n",
            done, cycles, (benchNowMs() - soakStart) / 1000,
