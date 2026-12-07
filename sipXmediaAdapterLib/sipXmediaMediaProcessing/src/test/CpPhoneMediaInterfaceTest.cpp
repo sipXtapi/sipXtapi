@@ -22,6 +22,7 @@
 #include <mi/MiIntNotf.h>
 #include <os/OsTask.h>
 #include <utl/UtlSList.h>
+#include <utl/UtlSListIterator.h>
 #include <utl/UtlInt.h>
 #include <utl/UtlHashBag.h>
 #include <os/OsMsgDispatcher.h>
@@ -3626,15 +3627,34 @@ class CpPhoneMediaInterfaceTest : public SIPX_UNIT_BASE_CLASS
         {
             SIPX_TEST_SKIP("no output audio device");
         }
+        // The first output device that keeps time. ALSA's "null" device
+        // discards audio at once, so it ticks as fast as its thread can
+        // loop (about a million ticks a second on a machine with no sound
+        // card, such as a CI runner); it cannot show whether the timer
+        // was retired.
         UtlSList deviceList;
         CpMediaInterfaceFactory::getOutputDeviceList(deviceList);
-        UtlString* pFirst = (UtlString*)deviceList.first();
-        if (pFirst == NULL)
+        UtlString realDevice;
+        int numDevices = 0;
+        UtlSListIterator devIter(deviceList);
+        UtlString* pName;
+        while ((pName = (UtlString*)devIter()) != NULL)
+        {
+            numDevices++;
+            if (realDevice.isNull() && pName->compareTo("null") != 0)
+            {
+                realDevice = *pName;
+            }
+        }
+        deviceList.destroyAll();
+        if (numDevices == 0)
         {
             SIPX_TEST_SKIP("no output audio device");
         }
-        UtlString realDevice(*pFirst);
-        deviceList.destroyAll();
+        if (realDevice.isNull())
+        {
+            SIPX_TEST_SKIP("only ALSA's null output device, which keeps no time");
+        }
 
         // Default 10 ms frames: 100 ticks a second. Allow jitter, and
         // devices that deliver in bursts, but not double rate or none.
