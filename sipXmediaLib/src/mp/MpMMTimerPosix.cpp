@@ -1,5 +1,5 @@
 //  
-// Copyright (C) 2006-2012 SIPez LLC.  All rights reserved.
+// Copyright (C) 2006-2026 SIPez LLC.  All rights reserved.
 //
 // Copyright (C) 2009 SIPfoundry Inc.
 // Licensed by SIPfoundry under the LGPL license.
@@ -81,6 +81,13 @@ MpMMTimerPosix::MpMMTimerPosix(MpMMTimer::MMTimerType type)
 MpMMTimerPosix::~MpMMTimerPosix()
 {
    mbTerminate = TRUE;
+
+   // The helper thread only sees mbTerminate when sigwait returns. If the
+   // timer is stopped or was never started, no timer signal will come, and
+   // the join below would wait forever. Wake the thread directly. It blocks
+   // this signal, so sigwait takes it and the handler never runs.
+   pthread_kill(mThread, gPosixTimerReg.getSignalNum());
+
 #ifndef ANDROID // [
    // Under Android this leads to hang. Not sure why.
    // Maybe not anymore with checkins on 20180130 to clean up the teardown of this object
