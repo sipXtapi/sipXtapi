@@ -639,6 +639,32 @@ UtlBoolean MprDecode::tryDecodeAsSignalling(const MpRtpBufPtr &rtp)
    if (pCurDec == NULL || !pCurDec->getInfo()->isSignalingCodec())
       return FALSE;
 
+#if 0
+   // Log each signaling (RFC4733 telephone-event) packet as it arrived, with
+   // the start of its payload - to diagnose events that decode to the wrong
+   // key or duration.  These packets are few (a handful per key press).
+   {
+      static const char hexDigits[] = "0123456789abcdef";
+      const unsigned char* payload = (const unsigned char*)rtp->getDataPtr();
+      unsigned payloadSize = rtp->getPayloadSize();
+      unsigned numBytes = payloadSize < 16 ? payloadSize : 16;
+      char payloadHex[3 * 16 + 1];
+      for (unsigned i = 0; i < numBytes; i++)
+      {
+         payloadHex[3 * i] = hexDigits[payload[i] >> 4];
+         payloadHex[3 * i + 1] = hexDigits[payload[i] & 0x0f];
+         payloadHex[3 * i + 2] = ' ';
+      }
+      payloadHex[3 * numBytes] = '\0';
+      OsSysLog::add(FAC_MP, PRI_INFO,
+                    "%s: signaling packet pt=%u ssrc=%u seq=%u ts=%u marker=%d size=%u payload=%s\n",
+                    getName().data(), (unsigned)rtp->getRtpPayloadType(),
+                    (unsigned)rtp->getRtpSSRC(), (unsigned)rtp->getRtpSequenceNumber(),
+                    (unsigned)rtp->getRtpTimestamp(), rtp->isRtpMarker() ? 1 : 0,
+                    payloadSize, payloadHex);
+   }
+#endif
+
    uint8_t event;
    UtlBoolean isStarted;
    UtlBoolean isStopped;
