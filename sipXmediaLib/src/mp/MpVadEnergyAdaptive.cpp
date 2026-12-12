@@ -9,6 +9,7 @@
 
 // APPLICATION INCLUDES
 #include <os/OsIntTypes.h>
+#include <os/OsSysLog.h>
 #include <mp/MpVadBase.h>
 #include <mp/MpVadEnergyAdaptive.h>
 
@@ -19,10 +20,11 @@
 #define DEFAULT_MIN_ENERGY    10000 ///< Absolute threshold floor (== MpVadSimple).
 #define DEFAULT_SPEECH_MARGIN 4     ///< Speech energy must exceed noise floor by this.
 #define DEFAULT_HANGOVER_MS   250   ///< Hold ACTIVE this long after energy drops.
+#define DEFAULT_NOISE_RISE_MS 1000  ///< Noise floor doubles this often while energy stays above it.
 
 // Noise-floor estimator tuning (fixed).
-#define NOISE_LEAK_SHIFT      10    ///< Slow upward leak: floor += floor>>this (+1)/frame.
 #define NOISE_FLOOR_MIN       200   ///< Floor never drops below this (avoids zero threshold).
+#define NOISE_SEED_HEADROOM   2     ///< The first frame seeds the floor this many margins below it.
 
 // STATIC VARIABLE INITIALIZATIONS
 const char *MpVadEnergyAdaptive::name = "EnergyAdaptive";
@@ -37,6 +39,8 @@ MpVadEnergyAdaptive::MpVadEnergyAdaptive()
 , mSpeechMargin(DEFAULT_SPEECH_MARGIN)
 , mHangoverMs(DEFAULT_HANGOVER_MS)
 , mHangoverSamples(0)
+, mNoiseRiseMs(DEFAULT_NOISE_RISE_MS)
+, mNoiseRiseSamples(0)
 {
    resetState();
 }
@@ -48,8 +52,10 @@ MpVadEnergyAdaptive::~MpVadEnergyAdaptive()
 OsStatus MpVadEnergyAdaptive::init(int samplesPerSec)
 {
    mSamplesPerSecond = samplesPerSec;
-   // Convert the hangover time to a sample count for this stream's rate.
+   // Convert the hangover and noise rise times to sample counts for this
+   // stream's rate.
    mHangoverSamples = (mHangoverMs * mSamplesPerSecond) / 1000;
+   updateNoiseRiseSamples();
    resetState();
    return OS_SUCCESS;
 }
@@ -67,6 +73,37 @@ void MpVadEnergyAdaptive::reset()
 {
    // Drop per-stream adaptation but keep configured parameters.
    resetState();
+}
+
+void MpVadEnergyAdaptive::updateNoiseRiseSamples()
+{
+   // The floor grows by floor * frameSamples / mNoiseRiseSamples each frame,
+   // i.e. exponentially with time constant mNoiseRiseSamples. For it to double
+   // in mNoiseRiseMs, the time constant is mNoiseRiseMs / ln(2) (1/ln(2) is
+   // 1.4427). Never 0: it is a divisor.
+   mNoiseRiseSamples =
+      (int)(((int64_t)mNoiseRiseMs * mSamplesPerSecond * 14427) / 10000000);
+   if (mNoiseRiseSamples < 1)
+      mNoiseRiseSamples = 1;
+}
+
+void MpVadEnergyAdaptive::followNoiseFloorMin(int oldFloorMin)
+{
+   // A floor held at the old minimum (no noise above it was measured) moves
+   // to the new one, so a changed MinimumEnergy or SpeechMargin takes effect
+   // at once. A floor above it is a real noise measurement, and is kept.
+   if (mHaveNoiseEstimate && mNoiseFloor <= oldFloorMin)
+      mNoiseFloor = noiseFloorMin();
+}
+
+int MpVadEnergyAdaptive::noiseFloorMin() const
+{
+   // Below MinimumEnergy / SpeechMargin the floor cannot affect a decision -
+   // the threshold is MinimumEnergy either way - so it is kept from falling
+   // further. Then, when the background noise steps up, the floor starts
+   // rising from there rather than from digital silence.
+   int floorMin = mMinEnergy / mSpeechMargin;
+   return (floorMin > NOISE_FLOOR_MIN) ? floorMin : NOISE_FLOOR_MIN;
 }
 
 /* ============================ MANIPULATORS ============================== */
@@ -107,13 +144,20 @@ MpSpeechType MpVadEnergyAdaptive::processFrame(uint32_t packetTimeStamp,
       return speechParams.mSpeechType;
    }
 
-   // --- Adaptive noise floor (minimum statistics with a slow upward leak) ---
+   // --- Adaptive noise floor (minimum statistics with a timed upward rise) ---
    // Instant-track downward captures the true noise minimum even between
-   // words; slow leak upward recovers if the background level rises and keeps
-   // sustained speech from permanently corrupting the estimate.
+   // words. Upward, the floor doubles every NoiseRiseMs while the energy stays
+   // above it: that follows a rise in the background level within seconds,
+   // while the natural pauses in speech keep pulling the floor back down, so
+   // talking is not absorbed into it.
    if (!mHaveNoiseEstimate)
    {
-      mNoiseFloor = frameEnergy;
+      // Seed below the first frame, so that a stream starting mid-speech
+      // reads ACTIVE right away (seeding at the frame's energy would read it,
+      // and speech like it, as SILENT until a pause). A stream starting on
+      // steady noise reads ACTIVE until the floor has risen to it - about
+      // log2(NOISE_SEED_HEADROOM) * NoiseRiseMs.
+      mNoiseFloor = frameEnergy / (NOISE_SEED_HEADROOM * mSpeechMargin);
       mHaveNoiseEstimate = TRUE;
    }
    else if (frameEnergy < mNoiseFloor)
@@ -122,10 +166,14 @@ MpSpeechType MpVadEnergyAdaptive::processFrame(uint32_t packetTimeStamp,
    }
    else
    {
-      mNoiseFloor += (mNoiseFloor >> NOISE_LEAK_SHIFT) + 1;
+      int64_t floor = (int64_t)mNoiseFloor;
+      floor += (floor * mLastFrameSize) / mNoiseRiseSamples + 1;
+      // Rising past the frame's energy would only be undone by the next frame.
+      mNoiseFloor = (floor > frameEnergy) ? frameEnergy : (int)floor;
    }
-   if (mNoiseFloor < NOISE_FLOOR_MIN)
-      mNoiseFloor = NOISE_FLOOR_MIN;
+   const int floorMin = noiseFloorMin();
+   if (mNoiseFloor < floorMin)
+      mNoiseFloor = floorMin;
 
    // Speech threshold: a margin above the noise floor, but never below the
    // absolute minimum. 64-bit math avoids overflow when the floor is large.
@@ -174,7 +222,9 @@ OsStatus MpVadEnergyAdaptive::setParam(const char* paramName, void* value)
 {
    if (strcmp(paramName, "MinimumEnergy") == 0)
    {
+      const int oldFloorMin = noiseFloorMin();
       mMinEnergy = *(int*)value;
+      followNoiseFloorMin(oldFloorMin);
       return OS_SUCCESS;
    }
    else if (strcmp(paramName, "SpeechMargin") == 0)
@@ -182,7 +232,9 @@ OsStatus MpVadEnergyAdaptive::setParam(const char* paramName, void* value)
       int margin = *(int*)value;
       if (margin >= 1)
       {
+         const int oldFloorMin = noiseFloorMin();
          mSpeechMargin = margin;
+         followNoiseFloorMin(oldFloorMin);
          return OS_SUCCESS;
       }
    }
@@ -195,6 +247,16 @@ OsStatus MpVadEnergyAdaptive::setParam(const char* paramName, void* value)
       if (mSamplesPerSecond > 0)
          mHangoverSamples = (mHangoverMs * mSamplesPerSecond) / 1000;
       return OS_SUCCESS;
+   }
+   else if (strcmp(paramName, "NoiseRiseMs") == 0)
+   {
+      int riseMs = *(int*)value;
+      if (riseMs >= 1)
+      {
+         mNoiseRiseMs = riseMs;
+         updateNoiseRiseSamples();
+         return OS_SUCCESS;
+      }
    }
    return OS_FAILED;
 }

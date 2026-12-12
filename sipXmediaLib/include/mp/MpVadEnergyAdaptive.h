@@ -16,10 +16,14 @@
 *
 *   - Adaptive noise floor: instead of comparing frame energy to a fixed
 *     threshold, it tracks the background-noise energy (minimum-statistics
-*     estimate with a slow upward leak) and declares speech only when the
-*     frame energy exceeds the noise floor by a configurable margin. This
-*     lets a noisy line's steady background read as SILENT (so the bridge AGC
-*     gate engages on it) while still detecting speech on a quiet line.
+*     estimate: it follows the energy down at once, and up by doubling every
+*     NoiseRiseMs) and declares speech only when the frame energy exceeds the
+*     noise floor by a configurable margin. This lets a noisy line's steady
+*     background read as SILENT (so the bridge AGC gate engages on it) while
+*     still detecting speech on a quiet line. The first frame seeds the floor
+*     well below its own energy, so a stream that starts mid-speech reads
+*     ACTIVE at once; one that starts on steady noise reads ACTIVE for about
+*     one NoiseRiseMs, until the floor has risen to it.
 *
 *   - Hangover: once speech is detected, the ACTIVE decision is held for a
 *     configurable time after the energy drops back below threshold. This
@@ -36,6 +40,12 @@
 *   - "SpeechMargin"  : how many times above the noise floor a frame must be
 *                       to count as speech (energy ratio).
 *   - "HangoverMs"    : hangover hold time in milliseconds.
+*   - "NoiseRiseMs"   : how long the noise floor takes to double while the
+*                       energy stays above it (>= 1). Shorter follows a rise
+*                       in the background faster; longer absorbs sustained
+*                       sound (eg: speech with no pauses, music) more slowly.
+*                       A step up in the noise level reads as speech for about
+*                       log2(step / SpeechMargin) * NoiseRiseMs.
 *
 *  @nosubgrouping
 */
@@ -93,6 +103,15 @@ protected:
      /// Reset just the per-stream adaptive state (keeps configured params).
    void resetState();
 
+     /// Recompute mNoiseRiseSamples from mNoiseRiseMs and the sample rate.
+   void updateNoiseRiseSamples();
+
+     /// Lowest value the noise floor is kept at.
+   int noiseFloorMin() const;
+
+     /// Move a floor held at oldFloorMin to the current noiseFloorMin().
+   void followNoiseFloorMin(int oldFloorMin);
+
 /* //////////////////////////// PRIVATE /////////////////////////////////// */
 private:
    // Configuration (persist across reset()).
@@ -101,6 +120,8 @@ private:
    int mSpeechMargin;     ///< Frame must exceed noise floor by this factor.
    int mHangoverMs;       ///< Hangover hold time, milliseconds.
    int mHangoverSamples;  ///< Hangover hold time converted to samples.
+   int mNoiseRiseMs;      ///< Noise floor doubling time while energy is above it.
+   int mNoiseRiseSamples; ///< Time constant of the floor's rise, in samples.
 
    // Per-stream adaptive state (cleared on reset()).
    int  mLastFrameSize;       ///< Samples in the last processed frame.

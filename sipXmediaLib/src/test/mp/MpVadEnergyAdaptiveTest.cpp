@@ -32,6 +32,9 @@
 *   - 700  : energy 489984, about 3x the noise - under the default 4x margin.
 *   - 1000 : energy ~1e6, about 6x the noise - speech over it.
 *   - 3000 : energy ~9e6, normal speech.
+*  With the defaults the noise floor is held at or above 2500
+*  (MinimumEnergy / SpeechMargin) and doubles every second while the energy
+*  stays above it.
 */
 class MpVadEnergyAdaptiveTest : public SIPX_UNIT_BASE_CLASS
 {
@@ -43,6 +46,7 @@ class MpVadEnergyAdaptiveTest : public SIPX_UNIT_BASE_CLASS
    CPPUNIT_TEST(testMatchesSimpleOnCleanLine);
    CPPUNIT_TEST(testMinimumEnergyFloor);
    CPPUNIT_TEST(testNoisyLineReadsSilent);
+   CPPUNIT_TEST(testStartsMidSpeech);
    CPPUNIT_TEST(testSpeechMargin);
    CPPUNIT_TEST(testHangover);
    CPPUNIT_TEST(testHangoverRearm);
@@ -50,7 +54,9 @@ class MpVadEnergyAdaptiveTest : public SIPX_UNIT_BASE_CLASS
    CPPUNIT_TEST(testUnknownParam);
    CPPUNIT_TEST(testCalcEnergyOnly);
    CPPUNIT_TEST(testResetKeepsParams);
-   CPPUNIT_TEST(testNoiseFloorRisesSlowly);
+   CPPUNIT_TEST(testNoiseFloorRise);
+   CPPUNIT_TEST(testNoiseFloorRiseParam);
+   CPPUNIT_TEST(testSustainedSoundAbsorbedSlowly);
    CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -153,19 +159,38 @@ public:
       // 7936 is ~40x the noise floor, but under the default 10000.
       CPPUNIT_ASSERT_EQUAL(MP_SPEECH_SILENT, process(mpVad, 90, 80));
 
+      // That frame nudged the floor up toward it, as a measure of the noise;
+      // a quiet frame brings it back down to the minimum.
+      process(mpVad, 0, 80);
+
+      // Lowering it takes effect at once - the floor held at the old minimum
+      // follows it down.
       int minEnergy = 5000;
       CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, mpVad->setParam("MinimumEnergy", &minEnergy));
       CPPUNIT_ASSERT_EQUAL(MP_SPEECH_ACTIVE, process(mpVad, 90, 80));
+
+      // And so does raising it.
+      processFrames(mpVad, 0, 80, 30); // past the hangover
+      minEnergy = 30000;
+      CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, mpVad->setParam("MinimumEnergy", &minEnergy));
+      CPPUNIT_ASSERT_EQUAL(MP_SPEECH_SILENT, process(mpVad, 150, 80));
+      CPPUNIT_ASSERT_EQUAL(MP_SPEECH_ACTIVE, process(mpVad, 200, 80));
    }
 
    // Steady background noise louder than MinimumEnergy reads as silence once
-   // the noise floor has its measure - from the first frame - where
-   // MpVadSimple calls it speech. Speech over the noise is still detected.
+   // the noise floor has risen to it, where MpVadSimple calls it speech.
+   // Speech over the noise is still detected.
    void testNoisyLineReadsSilent()
    {
       CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, mpVad->init(8000));
       MpVadSimple simple;
       CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, simple.init(8000));
+
+      // The first frame seeds the floor 2 margins below it, so a stream that
+      // starts on noise reads as speech until the floor has doubled (1s), plus
+      // the hangover (250ms): 126 frames.
+      const int activeFrames = countActiveFrames(mpVad, 400, 80, 1000);
+      assertInRange("frames of initial noise read as speech", activeFrames, 115, 135);
 
       for (int frame = 0; frame < 200; frame++)
       {
@@ -180,6 +205,25 @@ public:
       CPPUNIT_ASSERT_EQUAL(MP_SPEECH_ACTIVE, process(mpVad, 1000, 80));
    }
 
+   // A stream that starts mid-speech reads ACTIVE from its first frame, and
+   // through speech at a similar level.
+   void testStartsMidSpeech()
+   {
+      CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, mpVad->init(8000));
+      const int levels[] = {3000, 2500, 3200, 2400, 2800, 3000};
+      for (unsigned i = 0; i < sizeof(levels)/sizeof(levels[0]); i++)
+      {
+         char msg[64];
+         snprintf(msg, sizeof(msg), "frame %u, level %d", i, levels[i]);
+         CPPUNIT_ASSERT_EQUAL_MESSAGE(msg, MP_SPEECH_ACTIVE, process(mpVad, levels[i], 80));
+      }
+
+      // The first pause pulls the floor down to the line's noise.
+      processFrames(mpVad, 0, 80, 30);
+      CPPUNIT_ASSERT_EQUAL(MP_SPEECH_SILENT, process(mpVad, 0, 80));
+      CPPUNIT_ASSERT_EQUAL(MP_SPEECH_ACTIVE, process(mpVad, 150, 80));
+   }
+
    // SpeechMargin sets how far over the noise floor speech must be; values
    // under 1 are rejected and leave the margin unchanged.
    void testSpeechMargin()
@@ -190,7 +234,7 @@ public:
       CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, mpVad->setParam("HangoverMs", &hangover));
       CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, mpVad->init(8000));
 
-      processFrames(mpVad, 400, 80, 20);
+      settleOnNoise(mpVad, 400);
       CPPUNIT_ASSERT_EQUAL(MP_SPEECH_ACTIVE, process(mpVad, 700, 80));
       process(mpVad, 400, 80);
 
@@ -266,7 +310,7 @@ public:
    void testCalcEnergyOnly()
    {
       CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, mpVad->init(8000));
-      processFrames(mpVad, 400, 80, 20); // noise floor ~160000
+      settleOnNoise(mpVad, 400); // noise floor 160000
 
       MpSpeechParams params;
       params.mSpeechType = MP_SPEECH_COMFORT_NOISE;
@@ -301,7 +345,7 @@ public:
       CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, mpVad->setParam("HangoverMs", &hangover));
       CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, mpVad->init(8000));
 
-      processFrames(mpVad, 400, 80, 20); // noise floor ~160000
+      settleOnNoise(mpVad, 400); // noise floor 160000
       CPPUNIT_ASSERT_EQUAL(MP_SPEECH_SILENT, process(mpVad, 150, 80));
 
       mpVad->reset();
@@ -314,29 +358,52 @@ public:
       CPPUNIT_ASSERT_EQUAL(0, countActiveFrames(mpVad, 0, 80, 100));
    }
 
-   // When the background noise steps up, the floor leaks up to it slowly
-   // (sustained speech must not be absorbed into the floor), so the new noise
-   // reads as speech for a while and then as silence.
-   void testNoiseFloorRisesSlowly()
+   // When the background noise steps up, the floor rises to it by doubling
+   // every NoiseRiseMs (default 1s), whatever the frame size. From a quiet
+   // line (floor held at MinimumEnergy / SpeechMargin = 2500) to level 400
+   // noise (energy 160000) the floor must reach 40000: 4 doublings, plus the
+   // hangover - about 4.25s.
+   void testNoiseFloorRise()
+   {
+      const int ms8k = noiseStepMs(8000, 80);
+      assertInRange("ms of stepped-up noise read as speech (8kHz, 10ms)", ms8k, 3900, 4600);
+      // 20ms frames at 48kHz take the same time.
+      const int ms48k = noiseStepMs(48000, 960);
+      assertInRange("ms of stepped-up noise read as speech (48kHz, 20ms)", ms48k, 3900, 4600);
+
+      // Once absorbed it stays silence.
+      CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, mpVad->init(8000));
+      processFrames(mpVad, 0, 80, 10);
+      countActiveFrames(mpVad, 400, 80, 1000);
+      CPPUNIT_ASSERT_EQUAL(0, countActiveFrames(mpVad, 400, 80, 100));
+   }
+
+   // NoiseRiseMs sets the doubling time; values under 1 are rejected.
+   void testNoiseFloorRiseParam()
+   {
+      int riseMs = 0;
+      CPPUNIT_ASSERT_EQUAL(OS_FAILED, mpVad->setParam("NoiseRiseMs", &riseMs));
+      riseMs = -100;
+      CPPUNIT_ASSERT_EQUAL(OS_FAILED, mpVad->setParam("NoiseRiseMs", &riseMs));
+
+      // Half the doubling time: half the rise (plus the same 250ms hangover).
+      riseMs = 500;
+      CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, mpVad->setParam("NoiseRiseMs", &riseMs));
+      CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, mpVad->init(8000));
+      processFrames(mpVad, 0, 80, 10);
+      const int ms = countActiveFrames(mpVad, 400, 80, 10000) * 10;
+      assertInRange("ms of stepped-up noise read as speech (NoiseRiseMs 500)", ms, 2000, 2500);
+   }
+
+   // A sustained sound well over the noise floor (a long tone, or speech with
+   // no pauses) is only absorbed into the floor after many seconds: from the
+   // quiet floor (2500) to level 3000 (energy ~9e6) takes about 10s.
+   void testSustainedSoundAbsorbedSlowly()
    {
       CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, mpVad->init(8000));
       processFrames(mpVad, 0, 80, 10);
-
-      int frames = 0;
-      const int maxFrames = 10000; // 100s of 10ms frames
-      while (frames < maxFrames && process(mpVad, 400, 80) == MP_SPEECH_ACTIVE)
-      {
-         frames++;
-      }
-
-      char msg[128];
-      snprintf(msg, sizeof(msg), "noise read as speech for %d frames", frames);
-      // Not absorbed quickly: at least 10s of 10ms frames.
-      CPPUNIT_ASSERT_MESSAGE(msg, frames >= 1000);
-      // But absorbed eventually.
-      CPPUNIT_ASSERT_MESSAGE(msg, frames < maxFrames);
-      // And it stays silence once absorbed.
-      CPPUNIT_ASSERT_EQUAL(0, countActiveFrames(mpVad, 400, 80, 100));
+      const int ms = countActiveFrames(mpVad, 3000, 80, 100000) * 10;
+      assertInRange("ms of sustained sound read as speech", ms, 8000, 12000);
    }
 
 protected:
@@ -387,6 +454,34 @@ protected:
          count++;
       }
       return count;
+   }
+
+   // Feed steady noise at level until it reads SILENT - the floor is within
+   // SpeechMargin of it - then 5s more, for the floor to rise the rest of the
+   // way (log2(SpeechMargin) doublings) and sit at the noise's energy.
+   static void settleOnNoise(MpVadBase *pVad, int level)
+   {
+      int active = countActiveFrames(pVad, level, 80, 2000);
+      CPPUNIT_ASSERT(active < 2000);
+      processFrames(pVad, level, 80, 500);
+   }
+
+   // How long, in ms, noise that steps up from a quiet line to level 400
+   // reads as speech.
+   static int noiseStepMs(int samplesPerSec, unsigned samplesPerFrame)
+   {
+      MpVadEnergyAdaptive vad;
+      CPPUNIT_ASSERT_EQUAL(OS_SUCCESS, vad.init(samplesPerSec));
+      processFrames(&vad, 0, samplesPerFrame, 10);
+      const int frames = countActiveFrames(&vad, 400, samplesPerFrame, 100000);
+      return (int)(((int64_t)frames * samplesPerFrame * 1000) / samplesPerSec);
+   }
+
+   static void assertInRange(const char *what, int value, int low, int high)
+   {
+      char msg[160];
+      snprintf(msg, sizeof(msg), "%s: %d, expected %d..%d", what, value, low, high);
+      CPPUNIT_ASSERT_MESSAGE(msg, value >= low && value <= high);
    }
 
    // Hangover length, in frames, after a single speech frame on a quiet line.
