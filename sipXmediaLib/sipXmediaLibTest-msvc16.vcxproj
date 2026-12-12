@@ -422,6 +422,7 @@ xcopy /D /y $(SolutionDir)$(Platform)\$(Configuration)\codec_*.dll $(ProjectDir)
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\test\mp\MpAudioBufTest.cpp" />
+    <ClCompile Include="src\test\mp\MpBridgeAlgAgcTest.cpp" />
     <ClCompile Include="src\test\mp\MpBufTest.cpp" />
     <ClCompile Include="src\test\mp\MpCodecsPerformanceTest.cpp" />
     <ClCompile Include="src\test\mp\MpDspUtilsTest.cpp" />
@@ -435,6 +436,7 @@ xcopy /D /y $(SolutionDir)$(Platform)\$(Configuration)\codec_*.dll $(ProjectDir)
     <ClCompile Include="src\test\mp\MprBridgeTest.cpp" />
     <ClCompile Include="src\test\mp\MprBridgeTestWB.cpp" />
     <ClCompile Include="src\test\mp\MpResourceTest.cpp" />
+    <ClCompile Include="src\test\mp\MpVadEnergyAdaptiveTest.cpp" />
     <ClCompile Include="src\test\mp\MpResourceTopologyTest.cpp" />
     <ClCompile Include="src\test\mp\MprFromFileTest.cpp" />
     <ClCompile Include="src\test\mp\MprFromMicTest.cpp" />
