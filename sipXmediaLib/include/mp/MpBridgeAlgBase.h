@@ -5,6 +5,8 @@
 // Copyright (C) 2008 SIPez LLC. 
 // Licensed to SIPfoundry under a Contributor Agreement. 
 //  
+// Copyright (C) 2026 SIP Spectrum, Inc. All rights reserved.
+//  
 // $$ 
 ////////////////////////////////////////////////////////////////////////////// 
 
@@ -115,8 +117,20 @@ public:
      /// Set selected gain column to the given value.
    virtual void setGainMatrixColumn(int column, int numValues, const MpBridgeGain val[]) =0;
 
-     /// Save buffers amplitudes to internal array.
+     /// Save the AGC amplitudes of the buffers to the internal array.
    inline void saveAmplitudes(MpBufPtr inBufs[], int inBufsSize);
+     /**<
+     *  Uses agcAmplitude(), so the saved previous-frame amplitude is gated on
+     *  speech type exactly like the current-frame amplitude is.
+     */
+
+     /// Seed the saved amplitude of any input that has none yet.
+   inline void initAmplitudes(MpBufPtr inBufs[], int inBufsSize);
+     /**<
+     *  Called at the start of doMix(), so an input's first frame has a
+     *  previous amplitude to ramp from. Uses agcAmplitude(), like
+     *  saveAmplitudes().
+     */
 
 //@}
 
@@ -131,6 +145,34 @@ public:
      /// Get maximum number of outputs.
    inline
    int maxOutputs() const;
+
+     /// Amplitude that drives the AGC make-up gain for this buffer.
+   static inline MpAudioSample agcAmplitude(const MpAudioBufPtr &pBuf);
+     /**<
+     *  Active audio (see isActiveAudio()) uses its measured amplitude, so a
+     *  quiet talker is leveled up toward full scale. Silence, comfort noise
+     *  and muted audio use full scale, which makes the make-up gain collapse
+     *  to just the configured mix weight - i.e. no boost - so a non-talking
+     *  participant's background noise is not slowly amplified as the AGC
+     *  envelope decays.
+     *
+     *  @returns amplitude in the range 1..MpSpeechParams::MAX_AMPLITUDE
+     *           (never 0, so it is safe to divide by).
+     */
+
+     /// AGC make-up gain: weight * full-scale / amplitude, capped.
+   static inline MpBridgeGain agcScaledGain(MpBridgeGain weight,
+                                            MpAudioSample amplitude);
+     /**<
+     *  The result is capped at MP_BRIDGE_GAIN_MAKEUP_MAX. The cap limits how
+     *  aggressively a quiet or noisy input is boosted toward full scale and,
+     *  being <= MP_BRIDGE_GAIN_MAX, keeps the fixed-point gain from
+     *  overflowing int16 and wrapping negative.
+     *
+     *  @param[in] weight - configured mix weight of the input.
+     *  @param[in] amplitude - input amplitude, as returned by agcAmplitude().
+     *             Must be > 0.
+     */
 
 //@}
 
@@ -176,10 +218,42 @@ void MpBridgeAlgBase::saveAmplitudes(MpBufPtr inBufs[], int inBufsSize)
       if (inBufs[i].isValid())
       {
          MpAudioBufPtr pAudioBuf = inBufs[i];
-         MpAudioSample amplitude = pAudioBuf->getAmplitude();
-         mpPrevAmplitudes[i] = amplitude == 0 ? 1 : amplitude;
+         mpPrevAmplitudes[i] = agcAmplitude(pAudioBuf);
       }
    }
+}
+
+void MpBridgeAlgBase::initAmplitudes(MpBufPtr inBufs[], int inBufsSize)
+{
+   assert(inBufsSize <= mMaxInputs);
+   for (int i=0; i<inBufsSize; i++)
+   {
+      if (mpPrevAmplitudes[i] < 0 && inBufs[i].isValid())
+      {
+         MpAudioBufPtr pAudioBuf = inBufs[i];
+         mpPrevAmplitudes[i] = agcAmplitude(pAudioBuf);
+      }
+   }
+}
+
+MpAudioSample MpBridgeAlgBase::agcAmplitude(const MpAudioBufPtr &pBuf)
+{
+   MpAudioSample amplitude =
+      isActiveAudio(pBuf->getSpeechType()) ? pBuf->getAmplitude()
+                                           : MpSpeechParams::MAX_AMPLITUDE;
+   return (amplitude <= 0) ? (MpAudioSample)1 : amplitude;
+}
+
+MpBridgeGain MpBridgeAlgBase::agcScaledGain(MpBridgeGain weight,
+                                            MpAudioSample amplitude)
+{
+#ifdef MP_FIXED_POINT
+   int32_t raw = ((int32_t)weight * MAX_AMPLITUDE_ROUND) / amplitude;
+   return (MpBridgeGain)((raw > MP_BRIDGE_GAIN_MAKEUP_MAX) ? MP_BRIDGE_GAIN_MAKEUP_MAX : raw);
+#else
+   MpBridgeGain raw = (weight * MAX_AMPLITUDE_ROUND) / amplitude;
+   return (raw > MP_BRIDGE_GAIN_MAKEUP_MAX) ? MP_BRIDGE_GAIN_MAKEUP_MAX : raw;
+#endif
 }
 
 #endif  // _MpBridgeAlgBase_h_

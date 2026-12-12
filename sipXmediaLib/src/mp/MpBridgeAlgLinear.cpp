@@ -40,36 +40,6 @@
 // MACROS
 // STATIC VARIABLE INITIALIZATIONS
 
-// Amplitude used to drive the bridge AGC make-up gain. Active speech uses its
-// measured amplitude (so quiet talkers are leveled up toward full scale).
-// Silence and comfort noise use full scale, which makes the make-up gain
-// (weight * MAX_AMPLITUDE_ROUND / amplitude) collapse to just the configured
-// mix weight - i.e. no boost - so a non-talking participant's background noise
-// is not slowly amplified as the AGC envelope decays.
-static inline MpAudioSample bridgeAgcAmplitude(const MpAudioBufPtr &pBuf)
-{
-   MpAudioSample amplitude =
-      isActiveAudio(pBuf->getSpeechType()) ? pBuf->getAmplitude()
-                                           : MpSpeechParams::MAX_AMPLITUDE;
-   return (amplitude == 0) ? (MpAudioSample)1 : amplitude;
-}
-
-// Compute the bridge AGC make-up gain (weight * full-scale / amplitude),
-// capped at MP_BRIDGE_GAIN_MAKEUP_MAX. The cap limits how aggressively a quiet
-// or noisy input is boosted toward full scale, and (being <= MP_BRIDGE_GAIN_MAX)
-// also keeps the fixed-point int16 gain from overflowing/wrapping negative.
-static inline MpBridgeGain bridgeScaledGain(MpBridgeGain weight,
-                                            MpAudioSample amplitude)
-{
-#ifdef MP_FIXED_POINT
-   int32_t raw = ((int32_t)weight * MAX_AMPLITUDE_ROUND) / amplitude;
-   return (MpBridgeGain)((raw > MP_BRIDGE_GAIN_MAKEUP_MAX) ? MP_BRIDGE_GAIN_MAKEUP_MAX : raw);
-#else
-   MpBridgeGain raw = (weight * MAX_AMPLITUDE_ROUND) / amplitude;
-   return (raw > MP_BRIDGE_GAIN_MAKEUP_MAX) ? MP_BRIDGE_GAIN_MAKEUP_MAX : raw;
-#endif
-}
-
 static inline const char* speechTypeString(MpSpeechType type)
 {
     switch (type)
@@ -585,7 +555,7 @@ UtlBoolean MpBridgeAlgLinear::doMix(MpBufPtr inBufs[], int inBufsSize,
 #if defined(DISABLE_AGC_GAIN)
              MpSpeechParams::MAX_AMPLITUDE;
 #else
-             pAudioBuf->getAmplitude();
+             agcAmplitude(pAudioBuf); // same speech-type gating as below
 #endif
 
          mpPrevAmplitudes[i] = amplitude == 0 ? 1 : amplitude;
@@ -728,7 +698,7 @@ UtlBoolean MpBridgeAlgLinear::doMix(MpBufPtr inBufs[], int inBufsSize,
 #if defined(DISABLE_AGC_GAIN)
                 MpSpeechParams::MAX_AMPLITUDE;
 #else
-                bridgeAgcAmplitude(pInBuf); // gate make-up gain on speech type
+                agcAmplitude(pInBuf); // gate make-up gain on speech type
 #endif
 
             if (curAmplitude == 0)
@@ -765,7 +735,7 @@ UtlBoolean MpBridgeAlgLinear::doMix(MpBufPtr inBufs[], int inBufsSize,
             {
                // Calculate gain taking into account input amplitude.
                MpBridgeGain scaledGain =
-                  bridgeScaledGain(mExtendedInputs.getGain(extInput), curAmplitude);
+                  agcScaledGain(mExtendedInputs.getGain(extInput), curAmplitude);
 
 #if defined(ENABLE_AGC_GAIN_DEBUG)
                {
@@ -812,8 +782,8 @@ UtlBoolean MpBridgeAlgLinear::doMix(MpBufPtr inBufs[], int inBufsSize,
                // Calculate gain start and end taking into account previous
                // and current input amplitudes.
                MpBridgeGain origGain = mExtendedInputs.getGain(extInput);
-               MpBridgeGain scaledGainStart = bridgeScaledGain(origGain, prevAmplitude);
-               MpBridgeGain scaledGainEnd   = bridgeScaledGain(origGain, curAmplitude);
+               MpBridgeGain scaledGainStart = agcScaledGain(origGain, prevAmplitude);
+               MpBridgeGain scaledGainEnd   = agcScaledGain(origGain, curAmplitude);
 
 #if defined(ENABLE_AGC_GAIN_DEBUG)
                {
@@ -882,14 +852,7 @@ UtlBoolean MpBridgeAlgLinear::doMix(MpBufPtr inBufs[], int inBufsSize,
    // as the make-up gain above so prevAmplitude and curAmplitude stay
    // consistent (full scale for non-active audio). The speech<->silence
    // transition is then handled by the smooth mulLinear ramp.
-   for (int i = 0; i < inBufsSize; i++)
-   {
-       if (inBufs[i].isValid())
-       {
-           MpAudioBufPtr pAudioBuf = inBufs[i];
-           mpPrevAmplitudes[i] = bridgeAgcAmplitude(pAudioBuf);
-       }
-   }
+   saveAmplitudes(inBufs, inBufsSize);
 #endif
    return TRUE;
 }

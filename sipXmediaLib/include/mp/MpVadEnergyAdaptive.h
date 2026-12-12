@@ -1,5 +1,5 @@
 //
-// Copyright (C) 2026 SIPez LLC. All rights reserved.
+// Copyright (C) 2026 SIP Spectrum, Inc. All rights reserved.
 //
 // $$
 ///////////////////////////////////////////////////////////////////////////////
@@ -104,7 +104,8 @@ private:
 
    // Per-stream adaptive state (cleared on reset()).
    int  mLastFrameSize;       ///< Samples in the last processed frame.
-   int  mLastEnergy;          ///< Accumulated weighted energy of last frame.
+   int64_t mLastEnergy;       ///< Accumulated weighted energy of last frame
+                              ///< (64-bit: a long, loud frame overflows int).
    int  mNoiseFloor;          ///< Adaptive background-noise energy estimate.
    int  mHangoverSamplesLeft; ///< Remaining hangover, samples.
    UtlBoolean mHaveNoiseEstimate; ///< Has mNoiseFloor been seeded yet?

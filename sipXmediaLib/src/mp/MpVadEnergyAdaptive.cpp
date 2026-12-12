@@ -9,7 +9,6 @@
 
 // APPLICATION INCLUDES
 #include <os/OsIntTypes.h>
-#include <os/OsSysLog.h>
 #include <mp/MpVadBase.h>
 #include <mp/MpVadEnergyAdaptive.h>
 
@@ -77,7 +76,7 @@ int MpVadEnergyAdaptive::getEnergy() const
    if ((mSamplesPerSecond == 0) || (mLastFrameSize == 0))
       return 0;
    // Mean per-sample weighted energy, rescaled - frame-size independent.
-   return (mLastEnergy / mLastFrameSize) << ENERGY_SHIFT;
+   return (int)((mLastEnergy / mLastFrameSize) << ENERGY_SHIFT);
 }
 
 MpSpeechType MpVadEnergyAdaptive::processFrame(uint32_t packetTimeStamp,
@@ -89,8 +88,9 @@ MpSpeechType MpVadEnergyAdaptive::processFrame(uint32_t packetTimeStamp,
    if (mSamplesPerSecond == 0)
       return MP_SPEECH_UNKNOWN;
 
-   // Compute frame energy (same metric as MpVadSimple).
-   int energy = 0;
+   // Compute frame energy (same metric as MpVadSimple). 64-bit, since 960
+   // near-full-scale samples (20ms at 48kHz) overflow an int.
+   int64_t energy = 0;
    for (unsigned i = 0; i < inSamplesNum; i++)
       energy += ((int)pBuf[i] * (int)pBuf[i]) >> ENERGY_SHIFT;
 
@@ -152,6 +152,7 @@ MpSpeechType MpVadEnergyAdaptive::processFrame(uint32_t packetTimeStamp,
       result = MP_SPEECH_SILENT;
    }
 
+#if 0
    // --- TEMP VAD diagnostic (remove when done) ---
    {
       static unsigned sVadDbgCounter = 0;
@@ -164,6 +165,7 @@ MpSpeechType MpVadEnergyAdaptive::processFrame(uint32_t packetTimeStamp,
       }
    }
    // --- end diagnostic ---
+#endif
 
    return result;
 }
