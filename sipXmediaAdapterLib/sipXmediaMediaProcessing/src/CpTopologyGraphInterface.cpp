@@ -119,6 +119,8 @@ public:
     , mpResourceTopology(NULL)
     , mRtpAudioSendHostAddress()
     , mAudioDestinationSet(FALSE)
+    , mAudioRtcpMux(FALSE)
+    , mVideoRtcpMux(FALSE)
     , mIsMulticast(FALSE)
     , mIsCustomSockets(FALSE)
     , mNumRtpStreams(0)
@@ -138,6 +140,7 @@ public:
     , mRtpVideoReceiving(FALSE)
     , mpVideoCodec(NULL)
     , mpVideoDtls(NULL)
+    , mpVideoRtcpDtls(NULL)
 #endif
     , mRtpAudioSendHostPort(0)
     , mRtcpAudioSendHostPort(0)
@@ -150,6 +153,7 @@ public:
     , mContactType(CONTACT_AUTO)
     , mbAlternateDestinations(FALSE)
     , mpAudioDtls(NULL)
+    , mpAudioRtcpDtls(NULL)
     , mpAudioIceNominationContext(NULL)
 #ifdef VIDEO
     , mpVideoIceNominationContext(NULL)
@@ -225,6 +229,12 @@ public:
             mpAudioCodec = NULL; 
         }
 
+        if (mpAudioRtcpDtls)
+        {
+           delete mpAudioRtcpDtls;
+           mpAudioRtcpDtls = NULL;
+        }
+
         if (mpAudioDtls)
         {
            delete mpAudioDtls;
@@ -245,6 +255,12 @@ public:
             delete mpVideoCodec;
             mpVideoCodec = NULL;
         }
+        if (mpVideoRtcpDtls)
+        {
+           delete mpVideoRtcpDtls;
+           mpVideoRtcpDtls = NULL;
+        }
+
         if (mpVideoDtls)
         {
            delete mpVideoDtls;
@@ -258,6 +274,10 @@ public:
     MpResourceTopology *mpResourceTopology;
     UtlString mRtpAudioSendHostAddress;
     UtlBoolean mAudioDestinationSet;
+    /// RFC 5761: audio RTP and RTCP share one port. Set via setRtcpMux()
+    /// once negotiated; decides how many DTLS associations are needed.
+    UtlBoolean mAudioRtcpMux;
+    UtlBoolean mVideoRtcpMux;
     UtlBoolean mIsMulticast;
     UtlBoolean mIsCustomSockets;
     int mNumRtpStreams;
@@ -278,6 +298,9 @@ public:
     UtlBoolean mRtpVideoReceiving;
     SdpCodec* mpVideoCodec;
     MpDtls* mpVideoDtls;
+    /// Second DTLS association, handshaking over the video RTCP socket.
+    /// NULL when rtcp-mux collapses the two transports into one.
+    MpDtls* mpVideoRtcpDtls;
 #endif
 
     int mRtpAudioSendHostPort;
@@ -295,6 +318,12 @@ public:
 
     // Per-connection DTLS-SRTP handshake engine.
     MpDtls* mpAudioDtls;
+    /// Second DTLS association, handshaking over the audio RTCP socket.
+    ///
+    /// RFC 5764 section 3 requires one association per source/destination port
+    /// pair, so without rtcp-mux a DTLS-SRTP connection needs two: this one
+    /// keys SRTCP, mpAudioDtls keys SRTP. NULL when rtcp-mux is in use.
+    MpDtls* mpAudioRtcpDtls;
 
     // ICE nomination callback contexts — one per stream. Allocated in
     // setIceCredentials, freed in the destructor. Owned by this struct.
@@ -1295,7 +1324,7 @@ OsStatus CpTopologyGraphInterface::setConnectionDestination(int connectionId,
                     }
                     else
                     {
-                        ((OsDatagramSocket*)pMediaConnection->mpRtcpAudioSocket)->doConnect(remoteRtpPort,
+                        ((OsDatagramSocket*)pMediaConnection->mpRtcpAudioSocket)->doConnect(remoteRtcpPort,
                                                   remoteRtpHostAddress,
                                                   TRUE);
                     }
@@ -1314,6 +1343,20 @@ OsStatus CpTopologyGraphInterface::setConnectionDestination(int connectionId,
                   pMediaConnection->mpRtpAudioSocket,
                   pMediaConnection->mRtpAudioSendHostAddress,
                   pMediaConnection->mRtpAudioSendHostPort);
+            }
+
+            // The RTCP association is a separate 5-tuple, so it gets the RTCP
+            // socket and the peer's RTCP port. Both handshakes then run
+            // concurrently and complete independently.
+            if (pMediaConnection->mpAudioRtcpDtls &&
+                !pMediaConnection->mAudioRtcpMux &&
+                pMediaConnection->mpRtcpAudioSocket &&
+                pMediaConnection->mRtcpAudioSendHostPort > 0)
+            {
+               pMediaConnection->mpAudioRtcpDtls->setDestination(
+                  pMediaConnection->mpRtcpAudioSocket,
+                  pMediaConnection->mRtpAudioSendHostAddress,
+                  pMediaConnection->mRtcpAudioSendHostPort);
             }
         }
 
@@ -1608,33 +1651,45 @@ OsStatus CpTopologyGraphInterface::setDtlsSrtpParams(int connectionId,
    // Pick the right slot, resource names, socket, and destination based
    // on stream type.
    MpDtls**   ppDtls;
+   MpDtls**   ppRtcpDtls;
    UtlString  inResourceName;
    UtlString  outResourceName;
    OsSocket*  pRtpSocket;
+   OsSocket*  pRtcpSocket;
    UtlString* pSendAddr;
    int*       pSendPort;
+   int*       pRtcpSendPort;
    UtlBoolean destinationSet;
+   UtlBoolean rtcpMux = FALSE;
 
    if (mediaType == CpMediaInterface::AUDIO_STREAM)
    {
       ppDtls          = &mediaConnection->mpAudioDtls;
+      ppRtcpDtls      = &mediaConnection->mpAudioRtcpDtls;
       inResourceName  = DEFAULT_RTP_INPUT_RESOURCE_NAME;
       outResourceName = DEFAULT_RTP_OUTPUT_RESOURCE_NAME;
       pRtpSocket      = mediaConnection->mpRtpAudioSocket;
+      pRtcpSocket     = mediaConnection->mpRtcpAudioSocket;
       pSendAddr       = &mediaConnection->mRtpAudioSendHostAddress;
       pSendPort       = &mediaConnection->mRtpAudioSendHostPort;
+      pRtcpSendPort   = &mediaConnection->mRtcpAudioSendHostPort;
       destinationSet  = mediaConnection->mAudioDestinationSet;
+      rtcpMux         = mediaConnection->mAudioRtcpMux;
    }
    else  // VIDEO_STREAM
    {
 #ifdef VIDEO
       ppDtls          = &mediaConnection->mpVideoDtls;
+      ppRtcpDtls      = &mediaConnection->mpVideoRtcpDtls;
       inResourceName  = DEFAULT_VIDEO_RTP_INPUT_RESOURCE_NAME;
       outResourceName = DEFAULT_VIDEO_RTP_OUTPUT_RESOURCE_NAME;
       pRtpSocket      = mediaConnection->mpRtpVideoSocket;
+      pRtcpSocket     = mediaConnection->mpRtcpVideoSocket;
       pSendAddr       = &mediaConnection->mRtpVideoSendHostAddress;
       pSendPort       = &mediaConnection->mRtpVideoSendHostPort;
+      pRtcpSendPort   = &mediaConnection->mRtcpVideoSendHostPort;
       destinationSet  = mediaConnection->mVideoDestinationSet;
+      rtcpMux         = mediaConnection->mVideoRtcpMux;
 #else
       return OS_NOT_SUPPORTED;
 #endif
@@ -1643,7 +1698,20 @@ OsStatus CpTopologyGraphInterface::setDtlsSrtpParams(int connectionId,
    MpResourceTopology::replaceNumInName(inResourceName,  connectionId);
    MpResourceTopology::replaceNumInName(outResourceName, connectionId);
 
-   // Lazy-construct the per-stream MpDtls.
+   // Lazy-construct the per-stream MpDtls engines.
+   //
+   // A connection needs TWO of them. RFC 5764 section 3: "There MUST be a
+   // separate DTLS-SRTP session for each distinct pair of source and
+   // destination ports used by a media session", and section 4.2 has each
+   // association discard the key material for the traffic it does not carry.
+   // With RTP and RTCP on separate ports that means one handshake over each
+   // socket, producing unrelated master keys -- the RTP one keying SRTP, the
+   // RTCP one keying SRTCP. Protecting RTCP with the RTP association's keys
+   // produces SRTCP no conformant peer can authenticate.
+   //
+   // (Once rtcp-mux is supported there is a single port, hence a single
+   // association with DTLS_TRANSPORT_MUXED, and this second engine is not
+   // built at all.)
    bool newMpDtlsCreated = false;
    if (*ppDtls == NULL)
    {
@@ -1652,45 +1720,105 @@ OsStatus CpTopologyGraphInterface::setDtlsSrtpParams(int connectionId,
    }
    MpDtls* pDtls = *ppDtls;
 
+   // With rtcp-mux there is a single port, hence a single 5-tuple, hence a
+   // single association -- RFC 5764 section 3 only demands one per distinct
+   // port pair.  That association carries both kinds of traffic, so it keeps
+   // both halves of its derived key material (DTLS_TRANSPORT_MUXED publishes
+   // MP_SRTP_KEY_USE_RTP_AND_RTCP).  No second engine is built at all.
+   bool newRtcpDtlsCreated = false;
+   if (!rtcpMux && *ppRtcpDtls == NULL)
+   {
+      *ppRtcpDtls = new MpDtls();
+      newRtcpDtlsCreated = true;
+   }
+   else if (rtcpMux && *ppRtcpDtls != NULL)
+   {
+      // Multiplexing was turned on after an engine had been created for the
+      // RTCP transport (params set twice across a renegotiation). Drop it.
+      (*ppRtcpDtls)->shutdown();
+      delete *ppRtcpDtls;
+      *ppRtcpDtls = NULL;
+   }
+   MpDtls* pRtcpDtls = *ppRtcpDtls;
+
    MpDtls::DtlsRole dtlsRole =
       (role == SdpMediaLine::TCP_SETUP_ATTRIBUTE_ACTIVE)
          ? MpDtls::DTLS_ROLE_CLIENT
          : MpDtls::DTLS_ROLE_SERVER;
 
+   // Both associations use the same identity, peer fingerprint, hash and
+   // a=setup role -- they are the same call, just on two transports.
    OsStatus status = pDtls->setParams(remoteFingerprint, hashAlgorithm,
                                       dtlsRole,
                                       numProfilesOverride, profilesOverride);
-   if (status != OS_SUCCESS)
+   OsStatus rtcpStatus = (pRtcpDtls != NULL)
+      ? pRtcpDtls->setParams(remoteFingerprint, hashAlgorithm, dtlsRole,
+                             numProfilesOverride, profilesOverride)
+      : OS_SUCCESS;
+   if (status != OS_SUCCESS || rtcpStatus != OS_SUCCESS)
    {
       if (newMpDtlsCreated) delete *ppDtls;
       *ppDtls = NULL;
-      return status;
+      if (newRtcpDtlsCreated) delete *ppRtcpDtls;
+      *ppRtcpDtls = NULL;
+      return (status != OS_SUCCESS) ? status : rtcpStatus;
    }
 
+   pDtls->setTransport(rtcpMux ? MpDtls::DTLS_TRANSPORT_MUXED
+                               : MpDtls::DTLS_TRANSPORT_RTP);
    pDtls->setSrtpInstallTargets(inResourceName, outResourceName,
                                 mpTopologyGraph->getMsgQ());
    pDtls->setNotificationDispatcher(mpTopologyGraph->getNotificationDispatcher());
    pDtls->setConnectionId(connectionId);
 
+   if (pRtcpDtls != NULL)
+   {
+      pRtcpDtls->setTransport(MpDtls::DTLS_TRANSPORT_RTCP);
+      pRtcpDtls->setSrtpInstallTargets(inResourceName, outResourceName,
+                                       mpTopologyGraph->getMsgQ());
+      pRtcpDtls->setNotificationDispatcher(mpTopologyGraph->getNotificationDispatcher());
+      pRtcpDtls->setConnectionId(connectionId);
+   }
+
    // If destination is already known for this stream type, hand it over now.
+   // Each engine gets its own transport: RTP socket to the peer RTP port,
+   // RTCP socket to the peer RTCP port.
    if (destinationSet && pRtpSocket)
    {
       pDtls->setDestination(pRtpSocket, *pSendAddr, *pSendPort);
    }
+   if (pRtcpDtls != NULL && destinationSet && pRtcpSocket && *pRtcpSendPort > 0)
+   {
+      pRtcpDtls->setDestination(pRtcpSocket, *pSendAddr, *pRtcpSendPort);
+   }
 
    // Post the wire-up message to both From-Net and To-Net resources for
-   // this stream type.
-   OsStatus sIn  = MpDtls::setDtlsParams(inResourceName,
-                                         *(mpTopologyGraph->getMsgQ()),
-                                         pDtls);
-   OsStatus sOut = MpDtls::setDtlsParams(outResourceName,
-                                         *(mpTopologyGraph->getMsgQ()),
-                                         pDtls);
-   if (sIn != OS_SUCCESS || sOut != OS_SUCCESS)
+   // this stream type, once per engine. The messages carry the transport so
+   // the resources can keep the two associations apart.
+   OsStatus sIn      = MpDtls::setDtlsParams(inResourceName,
+                                             *(mpTopologyGraph->getMsgQ()),
+                                             pDtls);
+   OsStatus sOut     = MpDtls::setDtlsParams(outResourceName,
+                                             *(mpTopologyGraph->getMsgQ()),
+                                             pDtls);
+   OsStatus sRtcpIn  = OS_SUCCESS;
+   OsStatus sRtcpOut = OS_SUCCESS;
+   if (pRtcpDtls != NULL)
+   {
+      sRtcpIn  = MpDtls::setDtlsParams(inResourceName,
+                                       *(mpTopologyGraph->getMsgQ()),
+                                       pRtcpDtls);
+      sRtcpOut = MpDtls::setDtlsParams(outResourceName,
+                                       *(mpTopologyGraph->getMsgQ()),
+                                       pRtcpDtls);
+   }
+   if (sIn != OS_SUCCESS || sOut != OS_SUCCESS ||
+       sRtcpIn != OS_SUCCESS || sRtcpOut != OS_SUCCESS)
    {
       OsSysLog::add(FAC_CP, PRI_ERR,
          "CpTopologyGraphInterface::setDtlsSrtpParams: post failed "
-         "(in=%d, out=%d, mediaType=%d)", sIn, sOut, mediaType);
+         "(in=%d, out=%d, rtcpIn=%d, rtcpOut=%d, mediaType=%d)",
+         sIn, sOut, sRtcpIn, sRtcpOut, mediaType);
       return OS_FAILED;
    }
 
@@ -1830,6 +1958,122 @@ void CpTopologyGraphInterface::handleIceNomination(
    }
 }
 
+OsStatus CpTopologyGraphInterface::getRtpPacketCounts(int connectionId,
+                                                     CpMediaInterface::MEDIA_STREAM_TYPE mediaType,
+                                                     int& rtpPackets,
+                                                     int& rtcpPackets)
+{
+   rtpPackets  = 0;
+   rtcpPackets = 0;
+
+   CpTopologyMediaConnection* mediaConnection = getMediaConnection(connectionId);
+   if (mediaConnection == NULL)
+   {
+      return OS_NOT_FOUND;
+   }
+
+   UtlString inResourceName;
+   if (mediaType == CpMediaInterface::AUDIO_STREAM)
+   {
+      inResourceName = DEFAULT_RTP_INPUT_RESOURCE_NAME;
+   }
+   else
+   {
+#ifdef VIDEO
+      inResourceName = DEFAULT_VIDEO_RTP_INPUT_RESOURCE_NAME;
+#else
+      return OS_NOT_SUPPORTED;
+#endif
+   }
+   MpResourceTopology::replaceNumInName(inResourceName, connectionId);
+
+   MpRtpInputConnection* pConnection = NULL;
+   if (mpTopologyGraph->lookupResource(inResourceName,
+                                       (MpResource*&)pConnection) != OS_SUCCESS
+       || pConnection == NULL)
+   {
+      return OS_NOT_FOUND;
+   }
+
+   pConnection->getPacketCounts(rtpPackets, rtcpPackets);
+   return OS_SUCCESS;
+}
+
+OsStatus CpTopologyGraphInterface::setRtcpMux(int connectionId,
+                                             CpMediaInterface::MEDIA_STREAM_TYPE mediaType,
+                                             UtlBoolean enabled)
+{
+   CpTopologyMediaConnection* mediaConnection = getMediaConnection(connectionId);
+   if (mediaConnection == NULL)
+   {
+      return OS_NOT_FOUND;
+   }
+
+   UtlString   inResourceName;
+   UtlBoolean* pMuxFlag;
+   UtlBoolean  alreadyStarted;
+
+   if (mediaType == CpMediaInterface::AUDIO_STREAM)
+   {
+      inResourceName  = DEFAULT_RTP_INPUT_RESOURCE_NAME;
+      pMuxFlag        = &mediaConnection->mAudioRtcpMux;
+      alreadyStarted  = (mediaConnection->mRtpAudioSending ||
+                         mediaConnection->mRtpAudioReceiving) ? TRUE : FALSE;
+   }
+   else  // VIDEO_STREAM
+   {
+#ifdef VIDEO
+      inResourceName  = DEFAULT_VIDEO_RTP_INPUT_RESOURCE_NAME;
+      pMuxFlag        = &mediaConnection->mVideoRtcpMux;
+      alreadyStarted  = (mediaConnection->mRtpVideoSending ||
+                         mediaConnection->mRtpVideoReceiving) ? TRUE : FALSE;
+#else
+      return OS_NOT_SUPPORTED;
+#endif
+   }
+
+   // Changing the socket layout under a running stream would leave the
+   // renderer writing to one port while the peer listens on another, and
+   // would strand any DTLS association already handshaking on the RTCP
+   // transport. Refuse rather than half-apply.
+   if (alreadyStarted && *pMuxFlag != enabled)
+   {
+      OsSysLog::add(FAC_CP, PRI_ERR,
+         "CpTopologyGraphInterface::setRtcpMux: RTP already started on "
+         "connectionId=%d mediaType=%d; too late to change multiplexing",
+         connectionId, mediaType);
+      return OS_INVALID_STATE;
+   }
+
+   *pMuxFlag = enabled;
+
+   MpResourceTopology::replaceNumInName(inResourceName, connectionId);
+
+   // Only the receive side needs telling by message: it has to classify
+   // inbound packets by type rather than by which socket delivered them.
+   // Ordering is safe because MprFromNet::setSockets() is posted to this same
+   // queue by startRtpReceive(), so FIFO puts this first.
+   //
+   // The send side is NOT messaged. Its renderer is started synchronously by
+   // MpRtpOutputConnection::setSockets(), which takes the flag as an argument
+   // -- a queued message would still be sitting in the queue at that point and
+   // the first reports would leave on the wrong port.
+   OsStatus sIn = MprFromNet::setRtcpMux(inResourceName,
+                                         *(mpTopologyGraph->getMsgQ()), enabled);
+   if (sIn != OS_SUCCESS)
+   {
+      OsSysLog::add(FAC_CP, PRI_ERR,
+         "CpTopologyGraphInterface::setRtcpMux: post failed (in=%d)", sIn);
+      return OS_FAILED;
+   }
+
+   OsSysLog::add(FAC_CP, PRI_INFO,
+      "CpTopologyGraphInterface::setRtcpMux: connectionId=%d mediaType=%d "
+      "multiplexing %s", connectionId, mediaType, enabled ? "enabled" : "disabled");
+
+   return OS_SUCCESS;
+}
+
 OsStatus CpTopologyGraphInterface::getDtlsSrtpStatus(int connectionId,
                                                      CpMediaInterface::MEDIA_STREAM_TYPE mediaType,
                                                      UtlBoolean& handshakeComplete,
@@ -1854,6 +2098,13 @@ OsStatus CpTopologyGraphInterface::getDtlsSrtpStatus(int connectionId,
 #else
       : NULL;
 #endif
+   MpDtls* pRtcpDtls = (mediaType == CpMediaInterface::AUDIO_STREAM)
+      ? mediaConnection->mpAudioRtcpDtls
+#ifdef VIDEO
+      : mediaConnection->mpVideoRtcpDtls;
+#else
+      : NULL;
+#endif
    if (pDtls == NULL)
    {
       // DTLS-SRTP not configured on this connection.
@@ -1871,6 +2122,47 @@ OsStatus CpTopologyGraphInterface::getDtlsSrtpStatus(int connectionId,
       // FALSE before it even started.
       handshakeComplete = (state == MpDtls::DTLS_STATE_ACTIVE ||
          state == MpDtls::DTLS_STATE_FAILED) ? TRUE : FALSE;
+   }
+
+   // Without rtcp-mux the connection has two associations, so fold the RTCP
+   // one into the answer.  The rule is NOT a plain AND:
+   //
+   //   - SUCCESS is conjunctive.  The connection is only usable once both
+   //     associations are up, so fingerprintVerified requires the peer
+   //     certificate to have checked out on both transports, and "complete"
+   //     waits for both.  Reporting complete early would let a caller conclude
+   //     SRTCP is ready when its keys have not been derived yet.
+   //
+   //   - FAILURE is disjunctive.  One failed association dooms the connection,
+   //     and the other may still be grinding through DTLS retransmits until
+   //     the hard timeout seconds later.  Making the caller wait for that
+   //     would turn a prompt, decisive failure into a long stall -- and left
+   //     "complete" FALSE for a connection that is already dead.
+   if (status == OS_SUCCESS && pRtcpDtls != NULL)
+   {
+      MpDtls::DtlsState                rtcpState;
+      MpDtls::FailureReason            rtcpReason;
+      SdpMediaLine::SdpCryptoSuiteType rtcpSuite = SdpMediaLine::CRYPTO_SUITE_TYPE_NONE;
+      UtlBoolean                       rtcpVerified = FALSE;
+
+      if (pRtcpDtls->getStatus(rtcpState, rtcpReason, rtcpSuite, rtcpVerified) == OS_SUCCESS)
+      {
+         UtlBoolean rtpFailed  = (state == MpDtls::DTLS_STATE_FAILED) ? TRUE : FALSE;
+         UtlBoolean rtcpFailed = (rtcpState == MpDtls::DTLS_STATE_FAILED) ? TRUE : FALSE;
+         UtlBoolean rtcpDone   = (rtcpState == MpDtls::DTLS_STATE_ACTIVE ||
+                                  rtcpFailed) ? TRUE : FALSE;
+
+         if (rtpFailed || rtcpFailed)
+         {
+            handshakeComplete = TRUE;
+         }
+         else
+         {
+            handshakeComplete = (handshakeComplete && rtcpDone) ? TRUE : FALSE;
+         }
+
+         fingerprintVerified = (fingerprintVerified && rtcpVerified) ? TRUE : FALSE;
+      }
    }
 
    return status;
@@ -2098,11 +2390,59 @@ OsStatus CpTopologyGraphInterface::startRtpSendImpl(int connectionId,
          if (!mediaConnection->mpAudioDtls)
          {
             MpSrtp::setSrtpParams(outConnectionName, *(mpTopologyGraph->getMsgQ()), cryptoSuite, cryptoKey);
+
+#ifdef INCLUDE_RTCP /* [ */
+            // Latch the RTCP renderer closed before it is started below.
+            //
+            // The key install above only POSTS a message, drained on the media
+            // thread, while setSockets() runs on this thread and starts the RTCP
+            // reporting timer -- an OsTimer independent of the flowgraph.  The
+            // first alarm is a full reporting period out (CRTCPTimer arms with
+            // periodicEvery(period, period)), so at the production 5 second
+            // cadence the key normally lands hundreds of frames early.
+            //
+            // "Normally" is not "always": if the media thread is not draining --
+            // flowgraph not yet ticking, a stalled frame, a debugger break -- the
+            // timer fires regardless, and one composite report carrying our SSRC,
+            // CNAME and reception statistics goes out in the clear.  That is
+            // exactly the metadata SRTCP exists to hide, and one packet is all a
+            // passive observer needs.
+            //
+            // So withhold reports until the keys arrive, exactly as the DTLS-SRTP
+            // path does via MPRM_SET_DTLS_PARAMS.
+            //
+            // The test is "can this suite actually be keyed", not merely "was a
+            // suite asked for".  Latching on a suite that will never produce a
+            // session would withhold every report for the life of the
+            // connection, trading "media is not encrypted" -- which is logged
+            // loudly by MpSrtp::setSrtpParams -- for "RTCP silently stopped",
+            // which is not.  Two ways that happens: sipXmediaLib built without
+            // ENABLE_SRTP, and a suite the linked-in libsrtp lacks the cipher
+            // for (typically GCM without an external crypto backend).
+            //
+            // isCryptoSuiteSupported() answers both at runtime, and returns
+            // false for CRYPTO_SUITE_TYPE_NONE, so an unencrypted connection
+            // keeps emitting plain RTCP.  Asking sipXmediaLib rather than
+            // testing ENABLE_SRTP here keeps that define out of this project,
+            // where it otherwise has no effect.
+            if (MpSrtp::isCryptoSuiteSupported(cryptoSuite))
+            {
+               IRTCPConnection* pRtcpConnection = pConnection->getRTCPConnection();
+               if (pRtcpConnection)
+               {
+                  pRtcpConnection->SetSrtpRequired(true);
+               }
+            }
+#endif /* INCLUDE_RTCP ] */
          }
 
          // Set sockets to send to.
+         // Hand the multiplexing decision over synchronously: setSockets()
+         // starts the RTCP renderer right here, before any queued message
+         // could have been drained.
          pConnection->setSockets(*mediaConnection->mpRtpAudioSocket,
-                                 *mediaConnection->mpRtcpAudioSocket);
+                                 *mediaConnection->mpRtcpAudioSocket,
+                                 mediaConnection->mAudioRtcpMux);
 
          // Tell encoder which codecs to use (data codec and signaling codec)
          // and enable it.
@@ -4656,6 +4996,21 @@ OsStatus CpTopologyGraphInterface::deleteMediaConnection(CpTopologyMediaConnecti
 
    if(mediaConnection->getValue() >= 0)
    {
+       // Silence the DTLS engines BEFORE the resources go away.  The
+       // synchronize() below fences everything queued up to the destroy, but a
+       // retransmit or handshake-timeout timer firing after that fence would
+       // post a message naming a resource that no longer exists, and
+       // MpFlowGraphBase::processMessages asserts when the lookup fails.  Most
+       // likely to bite when a handshake is still outstanding at teardown,
+       // which is exactly the case for the RTCP association when the peer
+       // never answered.
+       if (mediaConnection->mpAudioDtls)     mediaConnection->mpAudioDtls->shutdown();
+       if (mediaConnection->mpAudioRtcpDtls) mediaConnection->mpAudioRtcpDtls->shutdown();
+#ifdef VIDEO
+       if (mediaConnection->mpVideoDtls)     mediaConnection->mpVideoDtls->shutdown();
+       if (mediaConnection->mpVideoRtcpDtls) mediaConnection->mpVideoRtcpDtls->shutdown();
+#endif
+
        mpTopologyGraph->destroyResources(*mediaConnection->mpResourceTopology,
                                          mediaConnection->getValue());
        mediaConnection->setValue(-1);

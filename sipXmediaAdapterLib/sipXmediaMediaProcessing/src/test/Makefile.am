@@ -14,10 +14,12 @@ testsuite_LDADD = \
     @SIPXPORT_LIBS@ \
     @SIPXMEDIA_LIBS@ \
     ../libsipXmediaProcessing.la \
-    $(GIPS_OBJS)
+    $(GIPS_OBJS) \
+    @SRTP_LIBS@
 
 testsuite_CXXFLAGS = -I$(SIPXUNITINC) \
-                     @CPPUNIT_CFLAGS@
+                     @CPPUNIT_CFLAGS@ \
+                     @SRTP_CXXFLAGS@
 
 testsuite_CPPFLAGS = @CPPUNIT_CFLAGS@
 
@@ -41,6 +43,8 @@ testsuite_SOURCES = \
     ../../../../sipXportLib/src/test/os/UnitTestLogHooks.cpp \
     CpCryptoTest.cpp \
     CpDtlsTest.cpp \
+    CpRtcpMuxTest.cpp \
+    CpSrtcpTest.cpp \
     CpPhoneMediaInterfaceTest.cpp
 
 # [DEBUG ASSISTANT] List a single unittest to isoloate a unittest for

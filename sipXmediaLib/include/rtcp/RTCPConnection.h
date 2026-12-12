@@ -1,5 +1,5 @@
 //  
-// Copyright (C) 2022 SIP Spectrum, Inc.  All rights reserved.
+// Copyright (C) 2022-2026 SIP Spectrum, Inc.  All rights reserved.
 //
 // Copyright (C) 2006-2013 SIPez LLC.  All rights reserved.
 //
@@ -19,6 +19,7 @@
 #include "rtcp/RtcpConfig.h"
 
 //  Includes
+#include "os/OsMutex.h"
 #include "NetworkChannel.h"
 #include "RTCPSource.h"
 #include "RTCPRender.h"
@@ -299,6 +300,50 @@ public:
  *
  */
     bool StopRenderer(void);
+
+
+/**
+ *
+ * Method Name:  SetSrtpParams
+ *
+ *
+ * Inputs:       SdpMediaLine::SdpCryptoSuiteType cryptoSuite
+ *               const UtlString&                 cryptoKey
+ *
+ * Outputs:      None
+ *
+ * Returns:      void
+ *
+ * Description:  Forwards the outbound SRTP key material to the RTCP Render
+ *               object, which protects the reports it generates as SRTCP.
+ *
+ * Usage Notes:  Safe to call before StartRenderer(): the render object exists
+ *               from Initialize() onward, independently of whether a network
+ *               render has been attached yet.
+ *
+ */
+    void SetSrtpParams(SdpMediaLine::SdpCryptoSuiteType cryptoSuite,
+                       const UtlString& cryptoKey);
+
+
+/**
+ *
+ * Method Name:  SetSrtpRequired
+ *
+ *
+ * Inputs:       bool bRequired
+ *
+ * Outputs:      None
+ *
+ * Returns:      void
+ *
+ * Description:  Tells the RTCP Render object to withhold reports until SRTP
+ *               key material has been installed.
+ *
+ * Usage Notes:  Used for DTLS-SRTP, whose keys only exist post-handshake.
+ *
+ */
+    void SetSrtpRequired(bool bRequired);
 
 
 /**
@@ -805,6 +850,36 @@ private:        // Private Data Members
  */
       CRTCPSource *m_poRTCPSource;
 
+
+/**
+ *
+ * Attribute Name:  m_tTeardownLock
+ *
+ * Type:            OsMutex
+ *
+ * Description: Serializes connection teardown against report generation.
+ *
+ *              GenerateRTCPReports() runs on the CRTCManager message thread
+ *              (driven by the reporting alarm), while StopRenderer() and
+ *              Terminate() run on the application thread by way of
+ *              CpTopologyGraphInterface::deleteConnection/release and
+ *              CRTCPSession::TerminateAllConnections.  Teardown clears
+ *              m_bInitialized and then releases and NULLs m_poRTCPRender and
+ *              m_poRTCPSource, which is precisely the state the report
+ *              generator dereferences.  Without this lock the m_bInitialized
+ *              test is a time-of-check/time-of-use window: the reporting
+ *              thread can pass the test and then dereference a render object
+ *              that the application thread has just freed.
+ *
+ *              No lock is held across an outbound IRTCPNotify callback:
+ *              Terminate() calls StopRenderer() before acquiring, and
+ *              StopRenderer() issues RTCPConnectionStopped() before its own
+ *              lock scope.  Each acquisition is therefore a leaf, so this
+ *              lock never nests with the session connection list lock and
+ *              correctness does not depend on OsMutex being recursive.
+ *
+ */
+      OsMutex m_tTeardownLock;
 
 };
 

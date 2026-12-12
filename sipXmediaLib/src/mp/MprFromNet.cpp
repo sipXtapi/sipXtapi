@@ -48,6 +48,7 @@
 #include <mp/NetInTask.h>
 #include <mp/MpFlowGraphBase.h>
 #include <mp/MpDtlsPacketMsg.h>
+#include <mp/MpIntResourceMsg.h>
 #include <mp/MpDtls.h>
 
 // EXTERNAL FUNCTIONS
@@ -74,7 +75,9 @@ MprFromNet::MprFromNet()
 , mDiscardSelectedStream(FALSE)
 , mDiscardedSSRC(0)
 , mpFlowGraph(NULL)
+, mRtcpMux(FALSE)
 , mpDtls(NULL)
+, mpDtlsRtcp(NULL)
 #ifdef INCLUDE_RTCP /* [ */
 , mpiRTCPDispatch(NULL)
 , mpiRTPDispatch(NULL)
@@ -199,21 +202,27 @@ UtlBoolean MprFromNet::handleMessage(MpResourceMsg& rMsg)
 
        case MpResourceMsg::MPRM_DTLS_PACKET:
        {
-          if (mpDtls != NULL)
+          MpDtlsPacketMsg* pMsg = (MpDtlsPacketMsg*)&rMsg;
+          MpDtls* pDtls = pMsg->isFromRtcpTransport() ? mpDtlsRtcp : mpDtls;
+          if (pDtls != NULL)
           {
-             MpDtlsPacketMsg* pMsg = (MpDtlsPacketMsg*)&rMsg;
              const UtlString& packet = pMsg->getPacket();
-             mpDtls->processIncomingPacket(packet.data(), packet.length());
+             pDtls->processIncomingPacket(packet.data(), packet.length());
           }
           handled = TRUE;
        }
        break;
 
+       // The retransmit and hard-timeout timers belong to one association, so
+       // the engine posts its transport as the message data (see
+       // MpDtls::postTimerMessage).  Driving the wrong engine here would stall
+       // one handshake while spuriously re-arming the other.
        case MpResourceMsg::MPRM_DTLS_RETRANSMIT:
        {
-          if (mpDtls != NULL)
+          MpDtls* pDtls = dtlsEngineForTimerMsg(rMsg);
+          if (pDtls != NULL)
           {
-             mpDtls->handleRetransmit();
+             pDtls->handleRetransmit();
           }
           handled = TRUE;
        }
@@ -221,9 +230,10 @@ UtlBoolean MprFromNet::handleMessage(MpResourceMsg& rMsg)
 
        case MpResourceMsg::MPRM_DTLS_HANDSHAKE_TIMEOUT:
        {
-          if (mpDtls != NULL)
+          MpDtls* pDtls = dtlsEngineForTimerMsg(rMsg);
+          if (pDtls != NULL)
           {
-             mpDtls->handleHandshakeTimeout();
+             pDtls->handleHandshakeTimeout();
           }
           handled = TRUE;
        }
@@ -239,14 +249,70 @@ UtlBoolean MprFromNet::handleMessage(MpResourceMsg& rMsg)
    return(handled);
 }
 
-UtlBoolean MprFromNet::setSrtpParams(SdpMediaLine::SdpCryptoSuiteType cryptoSuite, const UtlString& cryptoKey)
+MpDtls* MprFromNet::dtlsEngineForTimerMsg(const MpResourceMsg& rMsg) const
 {
-   return mSrtp.setSrtpParams(cryptoSuite, cryptoKey, TRUE /* forUnprotect? */);
+   // MpDtls posts its transport as the int payload; anything else came from
+   // an older sender and is assumed to be the RTP association.
+   const MpIntResourceMsg* pMsg =
+      dynamic_cast<const MpIntResourceMsg*>(&rMsg);
+   if (pMsg != NULL && pMsg->getData() == MpDtls::DTLS_TRANSPORT_RTCP)
+   {
+      return mpDtlsRtcp;
+   }
+   return mpDtls;
 }
 
-void MprFromNet::setDtls(MpDtls* pDtls, const UtlString& resourceName)
+UtlBoolean MprFromNet::setSrtpParams(SdpMediaLine::SdpCryptoSuiteType cryptoSuite,
+                                    const UtlString& cryptoKey,
+                                    MpSrtpKeyUse keyUse)
 {
-   mpDtls = pDtls;
+   UtlBoolean ok = TRUE;
+
+   if (keyUse != MP_SRTP_KEY_USE_RTCP_ONLY)
+   {
+      ok = mSrtp.setSrtpParams(cryptoSuite, cryptoKey, TRUE /* forUnprotect? */) && ok;
+   }
+   if (keyUse != MP_SRTP_KEY_USE_RTP_ONLY)
+   {
+      ok = mSrtcp.setSrtpParams(cryptoSuite, cryptoKey, TRUE /* forUnprotect? */) && ok;
+   }
+
+   OsSysLog::add(FAC_MP, PRI_DEBUG,
+      "MprFromNet::setSrtpParams: installed inbound keys for %s, cryptoSuite=%d, ok=%d",
+      MpSrtpKeyUseString(keyUse), cryptoSuite, ok);
+
+   return ok;
+}
+
+OsStatus MprFromNet::setRtcpMux(const UtlString& resourceName,
+                               OsMsgQ& flowgraphMessageQueue,
+                               UtlBoolean enabled)
+{
+   MpIntResourceMsg message(MpResourceMsg::MPRM_SET_RTCP_MUX, resourceName,
+                            enabled ? 1 : 0);
+   return flowgraphMessageQueue.send(message, OsTime::OS_INFINITY);
+}
+
+void MprFromNet::setRtcpMux(UtlBoolean enabled)
+{
+   mRtcpMux = enabled;
+
+   OsSysLog::add(FAC_MP, PRI_INFO,
+      "MprFromNet::setRtcpMux: RTP/RTCP multiplexing %s",
+      enabled ? "enabled" : "disabled");
+}
+
+void MprFromNet::setDtls(MpDtls* pDtls, const UtlString& resourceName,
+                         UtlBoolean forRtcpTransport)
+{
+   if (forRtcpTransport)
+   {
+      mpDtlsRtcp = pDtls;
+   }
+   else
+   {
+      mpDtls = pDtls;
+   }
    mDtlsResourceName = resourceName;
 }
 
@@ -312,22 +378,84 @@ OsStatus MprFromNet::pushPacket(const MpUdpBufPtr &udpBuf, bool isRtcp)
    const char* packetData = udpBuf->getDataPtr();
    int packetSize = udpBuf->getPacketSize();
 
-   // RFC 7983 demultiplex when DTLS-SRTP is configured for this connection.
-   // This runs on the NetInTask thread; for DTLS records we ferry the
-   // bytes to the media thread via MpDtlsPacketMsg, where MpDtls actually
-   // processes them. Note: RTCP traffic is not currently DTLS-demuxed.
-   if (mpDtls != NULL && !isRtcp && packetSize > 0)
+   // With rtcp-mux (RFC 5761) both kinds of packet arrive on the RTP socket,
+   // so which socket delivered this one says nothing about what it is.
+   // Classify by packet type instead: section 4 guarantees RTP payload types
+   // never collide with the RTCP packet types 192-223, which is why sipXtapi's
+   // dynamic payload IDs start at 96 (SdpCodec::SDP_CODEC_MAXIMUM_STATIC_CODEC
+   // + 1) and stay clear of the 64-95 range that would alias.
+   //
+   // Only the RTP/RTCP first-byte range is reclassified; STUN and DTLS records
+   // are left alone so the demux below still sees them.  SRTCP leaves both of
+   // these header bytes in the clear, so this works protected or not.
+   if (mRtcpMux && packetSize >= 2)
+   {
+      unsigned char b0 = (unsigned char)packetData[0];
+      if (b0 >= 128 && b0 <= 191)
+      {
+         isRtcp = MpSrtp::isRtcpPacket((const uint8_t*)packetData,
+                                       (size_t)packetSize) ? true : false;
+      }
+   }
+
+   // Pick the DTLS engine and the unprotect context belonging to the socket
+   // this packet arrived on, and never cross them.  Both are per transport:
+   // without rtcp-mux, RFC 5764 section 3 requires a separate DTLS association
+   // for each source and destination port pair, so the RTP and RTCP sockets run
+   // their own handshakes and end up with unrelated master keys.  SDES derives a
+   // single master key for the whole media line, but RTP and RTCP still get
+   // their own contexts from it, since RFC 3711 derives their session keys with
+   // different labels.
+   //
+   // Either can legitimately be absent.  pDtls is NULL on an SDES or plain RTP
+   // session, and on the RTCP transport when rtcp-mux collapsed the two
+   // associations into one.  rSrtp is unkeyed until a key arrives.
+   MpDtls* pDtls = isRtcp ? mpDtlsRtcp : mpDtls;
+   MpSrtp& rSrtp = isRtcp ? mSrtcp     : mSrtp;
+
+   // RFC 7983 demultiplex.  This runs for every connection, whatever keying was
+   // negotiated: what a packet IS does not depend on how the session was keyed,
+   // and a media socket can see DTLS records, STUN and RTP/RTCP either way.
+   // Gating the classification itself on an engine being present is what
+   // previously let a peer's stray DTLS handshake fall through to
+   // CRTCPHeader::VetPacket, which reported the record as a malformed RTCP
+   // packet once per retransmission.
+   //
+   // Runs on the NetInTask thread; DTLS records are ferried to the media thread
+   // via MpDtlsPacketMsg, where MpDtls processes them.
+   if (packetSize > 0)
    {
       unsigned char firstByte = (unsigned char)packetData[0];
 
       if (firstByte >= 20 && firstByte <= 63)
       {
-         // DTLS record. Post to media thread for MpDtls processing.
-         // Don't fall through to the SRTP unprotect path.
+         // DTLS record.
+         if (pDtls == NULL)
+         {
+            // Nothing on this transport can service it.  Reached when rtcp-mux
+            // is negotiated: there is deliberately no RTCP engine, because RFC
+            // 5764 section 3 wants one association per distinct port pair and
+            // muxing leaves exactly one.  A peer that offered both a=rtcp: and
+            // a=rtcp-mux (legal, RFC 5761 section 5.1.3 -- the a=rtcp: is the
+            // fallback for an answerer that will not mux) may still open a
+            // handshake on the RTCP port it offered.  Answering it would mean
+            // running a second association the negotiation ruled out, so drop
+            // and let the peer's handshake time out.
+            OsSysLog::add(FAC_MP, PRI_DEBUG,
+               "MprFromNet::pushPacket: DTLS record of size %d on the %s transport, "
+               "which has no DTLS association - dropping",
+               packetSize, isRtcp ? "RTCP" : "RTP");
+            return OS_SUCCESS;
+         }
+
+         // Post to media thread for MpDtls processing, tagged with the
+         // transport it arrived on so it reaches the right engine.
+         // Do not fall through to the SRTP unprotect path.
          ret = OS_FAILED;
          if (mpFlowGraph != NULL && !mDtlsResourceName.isNull())
          {
-            MpDtlsPacketMsg msg(mDtlsResourceName, packetData, packetSize);
+            MpDtlsPacketMsg msg(mDtlsResourceName, packetData, packetSize,
+                                isRtcp ? TRUE : FALSE);
             ret = mpFlowGraph->getMsgQ()->send(msg, OsTime::OS_INFINITY);
          }
          if (ret != OS_SUCCESS)
@@ -343,28 +471,44 @@ OsStatus MprFromNet::pushPacket(const MpUdpBufPtr &udpBuf, bool isRtcp)
       }
       else if (firstByte >= 128 && firstByte <= 191)
       {
-         // RTP/RTCP. Pre-handshake-or-pre-keyed we drop -- packets can't be
-         // authenticated yet. Once both DTLS is active AND SRTP keys have
-         // been installed via MpSetSrtpParamsMsg, fall through to the
-         // existing srtpUnprotectIfNeeded path.
-         if (!mpDtls->isActive() || !mSrtp.isSessionCreated())
+         // RTP or RTCP: the ordinary media path for every session, keyed or
+         // not.  Falls through to srtpUnprotectIfNeeded() below, which is a
+         // no-op on an unkeyed session and decrypts on an SDES or DTLS-SRTP one.
+         //
+         // The single exception is a transport whose keys come from DTLS whose
+         // handshake has not finished, or has finished but whose keys have not
+         // yet arrived via MpSetSrtpParamsMsg.  Nothing can authenticate the
+         // packet in that window, so drop it rather than hand ciphertext to the
+         // RTP parser.  SDES and plain RTP have no handshake to wait on and so
+         // never take this branch -- pDtls is NULL for them.
+         if (pDtls != NULL && (!pDtls->isActive() || !rSrtp.isSessionCreated()))
          {
-            OsSysLog::add(FAC_MP, PRI_DEBUG, "MprFromNet::pushPacket payload of size: %d dropped while waiting for DTLS-SRTP handshake to finish",
-               packetSize);
+            OsSysLog::add(FAC_MP, PRI_DEBUG,
+               "MprFromNet::pushPacket: %s packet of size %d dropped while waiting "
+               "for the DTLS-SRTP handshake to finish",
+               isRtcp ? "RTCP" : "RTP", packetSize);
             return OS_INVALID;
          }
          // fall through
       }
       else
       {
-         // Unrecognized first byte - drop.
-         OsSysLog::add(FAC_MP, PRI_ERR, "MprFromNet::pushPacket: Unrecognized first byte (0x%02x)", firstByte);
+         // Unrecognized first byte - drop.  RTP and RTCP both carry version 2
+         // in the top two bits, so nothing outside 128-191 can be either.
+         //
+         // Warning rather than error for the same reason as the unprotect
+         // failures in MpSrtp: this is inbound traffic being rejected, which is
+         // the demux doing its job, and anything that can reach the media port
+         // can provoke it.
+         OsSysLog::add(FAC_MP, PRI_WARNING,
+            "MprFromNet::pushPacket: Unrecognized first byte (0x%02x) on the %s transport, dropping",
+            firstByte, isRtcp ? "RTCP" : "RTP");
          return OS_INVALID;
       }
    }
 
-   // Note: Will NoOp and return OS_SUCCESS if ENABLE_SRTP is not defined
-   if (!mSrtp.srtpUnprotectIfNeeded((const uint8_t*)packetData, &packetSize, isRtcp))
+   // Note: Will NoOp and return OS_SUCCESS if ENABLE_SRTP is not defined, or if SRTP isn't used
+   if (!rSrtp.srtpUnprotectIfNeeded((const uint8_t*)packetData, &packetSize, isRtcp))
    {
       return OS_INVALID;
    }
@@ -437,6 +581,14 @@ OsStatus MprFromNet::pushPacket(const MpUdpBufPtr &udpBuf, bool isRtcp)
 #ifdef INCLUDE_RTCP /* [ */
    else
    {  // RTCP packet
+      // Counted here rather than on arrival: by this point the packet has been
+      // classified as RTCP, survived any DTLS gating, and been unprotected, so
+      // the count means "RTCP we accepted" rather than "datagrams that showed
+      // up".  That is what makes it useful for answering whether the peer's
+      // RTCP is actually getting through -- particularly with rtcp-mux, where
+      // it arrives on the RTP socket and is told apart by packet type.
+      mNumPktsRtcp++;
+
       // Dispatch the RTCP data packet to the RTCP Source object registered
       if(mpiRTCPDispatch)
       {
@@ -544,12 +696,21 @@ MpRtpBufPtr MprFromNet::parseRtpPacket(const char* packetData, int packetLength,
 
    if (packetLength < (int)sizeof(RtpHeader)) {
       // INVALID: shorter than an RTP packet header.
-      OsSysLog::add(FAC_MP, PRI_ERR, "MprFromNet::parseRtpPacket: packet too short (%d)", packetLength);
+      OsSysLog::add(FAC_MP, PRI_WARNING, "MprFromNet::parseRtpPacket: packet too short (%d)", packetLength);
       return rtpBuf; // contained pointer is still NULL
    }
 
    // Get new RTP buffer
    rtpBuf = MpMisc.RtpPool->getBuffer();
+
+   // The header and the payload come from separate pools (RtpHeadersPool and
+   // RtpPool), so a valid header can still be missing its payload buffer.  If
+   // either pool is empty (MpBufPool::getBuffer has already logged it), drop
+   // the packet rather than dereference a NULL buffer below.
+   if (!rtpBuf.isValid() || !rtpBuf->getData().isValid()) {
+      rtpBuf.release();
+      return rtpBuf; // contained pointer is NULL - caller drops the packet
+   }
 
    // Copy source IP and port
    rtpBuf->setIP(ip);
@@ -560,8 +721,13 @@ MpRtpBufPtr MprFromNet::parseRtpPacket(const char* packetData, int packetLength,
    offset = sizeof(RtpHeader);
 
    if (2 != rtpBuf->getRtpVersion()) {
-      // INVALID: we have only heard of version 2
-      OsSysLog::add(FAC_MP, PRI_ERR, "MprFromNet::parseRtpPacket: RTP version is not 2 (%d)", rtpBuf->getRtpVersion());
+      // INVALID: we have only heard of version 2.
+      //
+      // Unreachable from pushPacket(), whose demux only lets a first byte of
+      // 128-191 through, and that range IS version 2 in the top two bits.  Kept
+      // because parseRtpPacket() is also public API and cannot assume its caller
+      // screened the packet.
+      OsSysLog::add(FAC_MP, PRI_WARNING, "MprFromNet::parseRtpPacket: RTP version is not 2 (%d)", rtpBuf->getRtpVersion());
       rtpBuf.release();
       return rtpBuf;
    }
@@ -572,7 +738,7 @@ MpRtpBufPtr MprFromNet::parseRtpPacket(const char* packetData, int packetLength,
 
       if ((padBytes > 3) || (padBytes == 0)) {
          // INVALID: padding count is greater than 3.
-         OsSysLog::add(FAC_MP, PRI_ERR, "MprFromNet::parseRtpPacket: improper RTP padding (%d)", padBytes);
+         OsSysLog::add(FAC_MP, PRI_WARNING, "MprFromNet::parseRtpPacket: improper RTP padding (%d)", padBytes);
          rtpBuf.release();
          return rtpBuf;
       }
@@ -586,7 +752,7 @@ MpRtpBufPtr MprFromNet::parseRtpPacket(const char* packetData, int packetLength,
    csrcSize = csrcCount * sizeof(RtpSRC);
    if ((offset + csrcSize) > packetLength) {
       // INVALID: CSRC count indicates more CSRCs than remaining packet data
-      OsSysLog::add(FAC_MP, PRI_ERR, "MprFromNet::parseRtpPacket: packet too short (%d) for CSRC count (%d)", packetLength, csrcCount);
+      OsSysLog::add(FAC_MP, PRI_WARNING, "MprFromNet::parseRtpPacket: packet too short (%d) for CSRC count (%d)", packetLength, csrcCount);
       rtpBuf.release();
       return rtpBuf;
    }
@@ -617,7 +783,7 @@ MpRtpBufPtr MprFromNet::parseRtpPacket(const char* packetData, int packetLength,
       offset += (sizeof(uint32_t) * (1 + xLen));
       if (offset > packetLength) {
          // INVALID: we have moved beyond the end of data before reaching payload
-         OsSysLog::add(FAC_MP, PRI_ERR, "MprFromNet::parseRtpPacket: packet too short (%d) CSRC count=%d, extLen=%d", packetLength, csrcCount, (int)(sizeof(uint32_t) * (1 + xLen)));
+         OsSysLog::add(FAC_MP, PRI_WARNING, "MprFromNet::parseRtpPacket: packet too short (%d) CSRC count=%d, extLen=%d", packetLength, csrcCount, (int)(sizeof(uint32_t) * (1 + xLen)));
          rtpBuf.release();
          return rtpBuf;
       }
@@ -625,7 +791,7 @@ MpRtpBufPtr MprFromNet::parseRtpPacket(const char* packetData, int packetLength,
    }
 
    if (!rtpBuf->setPayloadSize(packetLength - offset)) {
-      OsSysLog::add(FAC_MP, PRI_ERR, "MprFromNet::parseRtpPacket: RTP buffer size is too small: %d (need %d)\n", rtpBuf->getPayloadSize(), packetLength - offset);
+      OsSysLog::add(FAC_MP, PRI_WARNING, "MprFromNet::parseRtpPacket: RTP buffer size is too small: %d (need %d)\n", rtpBuf->getPayloadSize(), packetLength - offset);
       rtpBuf.release();
       return rtpBuf;
    }
@@ -642,6 +808,16 @@ UtlBoolean MprFromNet::resetSocketsInternal(OsEvent *pEvent)
    {
       return FALSE;
    }
+
+   // What this connection actually took off the wire, logged once at teardown.
+   // mNumPushed counts datagrams handed over by NetInTask; the RTP and RTCP
+   // counts are incremented only after a packet has survived the demux and been
+   // unprotected, so comparing them says whether packets were lost before or
+   // after that point without needing per-packet logging.
+   OsSysLog::add(FAC_MP, PRI_DEBUG,
+      "MprFromNet::resetSockets(%p): datagrams=%d, accepted RTP=%d, accepted RTCP=%d, "
+      "dropped(noKey)=%d, dropped(loopback)=%d",
+      this, mNumPushed, mNumPktsRtp, mNumPktsRtcp, mNumEncDropped, mNumLoopDropped);
 
    OsStatus res;
 

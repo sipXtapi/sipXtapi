@@ -1,5 +1,5 @@
 //
-// Copyright (C) 2022 SIP Spectrum, Inc.  All rights reserved.
+// Copyright (C) 2022-2026 SIP Spectrum, Inc.  All rights reserved.
 //
 // Copyright (C) 2006-2013 SIPez LLC.  All rights reserved.
 //
@@ -185,34 +185,58 @@ CRTCManager::~CRTCManager(void)
         m_piSDESReport->Release(ADD_RELEASE_CALL_ARGS(__LINE__));
 
     // Iterate through the EventRegistration List and release all references
-    // to objects contained therein
-    m_tRegistrationList.TakeLock();
-    piRTCPNotify = m_tRegistrationList.RemoveFirstEntry();
-    while (piRTCPNotify != NULL)
+    // to objects contained therein.
+    //
+    // Release() MUST NOT be called while holding the registration list lock.
+    // Dropping the last reference to a subscriber destroys it, and subscribers
+    // unregister themselves from their destructors -- MpFlowGraphBase, which
+    // gets its Release() from DECLARE_IBASE_M, calls Unadvise() in
+    // ~MpFlowGraphBase() and so re-enters this list.  That breaks on both
+    // platforms: under POSIX CRITICAL_SECTION is a non-recursive OsBSem whose
+    // EnterCriticalSection() retries forever, and on Win32 the lock is
+    // recursive but the nested RemoveEntry() rewinds m_ptIterator, corrupting
+    // the cursor this loop is still using.
+    //
+    // Detach one entry at a time under the lock and release it once the lock
+    // is dropped.  The FIRST entry is re-read on every pass rather than using
+    // RemoveNextEntry(), because the list iterator is shared mutable state and
+    // cannot be carried across an unlocked window.
+    while (TRUE)
     {
+        m_tRegistrationList.TakeLock();
+        piRTCPNotify = m_tRegistrationList.RemoveFirstEntry();
+        m_tRegistrationList.ReleaseLock();
+
+        // List is drained
+        if (piRTCPNotify == NULL)
+            break;
+
         // Release Reference
         piRTCPNotify->Release(ADD_RELEASE_CALL_ARGS(__LINE__));
-
-        // Get Next Entry
-        piRTCPNotify = m_tRegistrationList.RemoveNextEntry();
     }
-    m_tRegistrationList.ReleaseLock();
 
     // Iterate through the RTCP Session object List and release all references
-    // to those objects
-    m_tSessionList.TakeLock();
-    piRTCPSession = m_tSessionList.RemoveFirstEntry();
-    while (piRTCPSession != NULL)
+    // to those objects.
+    //
+    // As above, neither TerminateAllConnections() nor Release() may run while
+    // the session list lock is held: both reach out into connection teardown
+    // and event notification, which take further locks and can destroy objects
+    // that unregister themselves on the way out.
+    while (TRUE)
     {
+        m_tSessionList.TakeLock();
+        piRTCPSession = m_tSessionList.RemoveFirstEntry();
+        m_tSessionList.ReleaseLock();
+
+        // List is drained
+        if (piRTCPSession == NULL)
+            break;
+
         // Terminate All RTCP Connections
         piRTCPSession->TerminateAllConnections();
 
         piRTCPSession->Release(ADD_RELEASE_CALL_ARGS(__LINE__));
-
-        // Get Next Entry
-        piRTCPSession = m_tSessionList.RemoveNextEntry();
     }
-    m_tSessionList.ReleaseLock();
 
     // Clear RTC Manager pointer
     m_spoRTCManager = NULL;
@@ -681,6 +705,27 @@ bool CRTCManager::ProcessMessage(CMessage *poMessage)
     // Check the event registration list for those subscribers that have a
     // matching interest.  For each matching interest, use the recipients
     // IRTCPNotify interface to deliver the message.
+    //
+    // This dispatch runs with the registration list lock HELD, which is the
+    // one place in the RTCP code that calls out while holding a list lock.
+    // It is deliberate.  The list holds one entry per live MpFlowGraphBase --
+    // that is, one per active call -- so it has no natural bound, and the
+    // alternatives are both worse than what they would prevent: a fixed-size
+    // snapshot would silently drop event notifications for calls past the cap,
+    // and a dynamically sized one would put an allocation on the hottest path
+    // in the subsystem.
+    //
+    // What makes it safe is that a subscriber cannot be destroyed inside this
+    // loop.  Advise() takes a reference before adding the subscriber, and the
+    // AddRef()/Release() pair below brackets the entire dispatch, so the count
+    // stays at two or more throughout and ~MpFlowGraphBase() -- which is what
+    // calls Unadvise() -- cannot run here.
+    //
+    // THE CONSTRAINT THIS RELIES ON:  an IRTCPNotify handler must never call
+    // Advise() or Unadvise(), directly or indirectly.  Doing so re-enters this
+    // lock, which under POSIX is a non-recursive OsBSem.  No handler does so
+    // today; one that did would trip the self-deadlock assert in
+    // EnterCriticalSection() (see BaseClass.cpp) rather than hanging silently.
     m_tRegistrationList.TakeLock();
     IRTCPNotify *piRTCPNotify = m_tRegistrationList.GetFirstEntry();
 
@@ -855,10 +900,6 @@ void CRTCManager::NewSDES(IGetSrcDescription *piGetSrcDescription,
     if(poMessage)
     {
         Post(poMessage);
-#if defined(__pingtel_on_posix__)
-	delete poMessage;
-	poMessage = NULL;
-#endif
     }
 }
 
@@ -912,10 +953,6 @@ void CRTCManager::UpdatedSDES(IGetSrcDescription *piGetSrcDescription,
     if(poMessage)
     {
         Post(poMessage);
-#if defined(__pingtel_on_posix__)
-        delete poMessage;
-        poMessage = NULL;
-#endif
     }
 }
 
@@ -967,10 +1004,6 @@ void CRTCManager::SenderReportReceived(
     if(poMessage)
     {
         Post(poMessage);
-#if defined(__pingtel_on_posix__)
-        delete poMessage;
-        poMessage = NULL;
-#endif
     }
 }
 
@@ -1022,10 +1055,6 @@ void CRTCManager::ReceiverReportReceived(
     if(poMessage)
     {
         Post(poMessage);
-#if defined(__pingtel_on_posix__)
-        delete poMessage;
-        poMessage = NULL;
-#endif
     }
 }
 
@@ -1076,10 +1105,6 @@ void CRTCManager::ByeReportReceived(IGetByeInfo        *piGetByeInfo,
     if(poMessage)
     {
         Post(poMessage);
-#if defined(__pingtel_on_posix__)
-        delete poMessage;
-        poMessage = NULL;
-#endif
     }
 }
 
@@ -1127,10 +1152,6 @@ void CRTCManager::SDESReportSent(IGetSrcDescription *piGetSrcDescription,
     if(poMessage)
     {
         Post(poMessage);
-#if defined(__pingtel_on_posix__)
-        delete poMessage;
-        poMessage = NULL;
-#endif
     }
 }
 
@@ -1180,10 +1201,6 @@ void CRTCManager::SenderReportSent(IGetSenderStatistics *piGetSenderStatistics,
     if(poMessage)
     {
         Post(poMessage);
-#if defined(__pingtel_on_posix__)
-        delete poMessage;
-        poMessage = NULL;
-#endif
     }
 }
 
@@ -1235,10 +1252,6 @@ void CRTCManager::ReceiverReportSent(
     if(poMessage)
     {
         Post(poMessage);
-#if defined(__pingtel_on_posix__)
-        delete poMessage;
-        poMessage = NULL;
-#endif
     }
 }
 
@@ -1289,10 +1302,6 @@ void CRTCManager::ByeReportSent(IGetByeInfo      *piGetByeInfo,
     if(poMessage)
     {
         Post(poMessage);
-#if defined(__pingtel_on_posix__)
-        delete poMessage;
-        poMessage = NULL;
-#endif
     }
 }
 
@@ -1345,10 +1354,6 @@ void CRTCManager::LocalSSRCCollision(IRTCPConnection    *piRTCPConnection,
     if(poMessage)
     {
         Post(poMessage);
-#if defined(__pingtel_on_posix__)
-        delete poMessage;
-        poMessage = NULL;
-#endif
     }
 }
 
@@ -1399,10 +1404,6 @@ void CRTCManager::RemoteSSRCCollision(IRTCPConnection    *piRTCPConnection,
     if(poMessage)
     {
         Post(poMessage);
-#if defined(__pingtel_on_posix__)
-        delete poMessage;
-        poMessage = NULL;
-#endif
     }
 }
 
@@ -1446,10 +1447,6 @@ void CRTCManager::RTCPReportingAlarm(IRTCPConnection     *piRTCPConnection,
     if(poMessage)
     {
         Post(poMessage);
-#if defined(__pingtel_on_posix__)
-        delete poMessage;
-        poMessage = NULL;
-#endif
     }
 }
 #endif /* INCLUDE_RTCP ] */
