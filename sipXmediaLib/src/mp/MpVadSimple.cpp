@@ -1,4 +1,6 @@
 //
+// Copyright (C) 2026 SIP Spectrum, Inc. All rights reserved.
+//
 // Copyright (C) 2008-2014 SIPez LLC.  All rights reserved.
 //
 // Copyright (C) 2008 SIPfoundry Inc.
@@ -69,7 +71,7 @@ int MpVadSimple::getEnergy() const
 {
    if ((mSamplesPerSecond == 0) || (mLastFrameSize == 0))
       return 0;
-   return (mLastEnergy/mLastFrameSize) << ENERGY_SHIFT;
+   return (int)((mLastEnergy/mLastFrameSize) << ENERGY_SHIFT);
 }
 
 
@@ -80,7 +82,8 @@ MpSpeechType MpVadSimple::processFrame(uint32_t packetTimeStamp,
                                        UtlBoolean calcEnergyOnly)
 {
    int i;
-   int energy = 0;
+   // 64-bit: 960 near-full-scale samples (20ms at 48kHz) overflow an int.
+   int64_t energy = 0;
 
    if (mSamplesPerSecond == 0)
       return MP_SPEECH_UNKNOWN;

@@ -35,6 +35,7 @@ testsuite_CPPFLAGS = @CPPUNIT_CFLAGS@
 testsuite_SOURCES = \
     ../../../sipXportLib/src/test/os/UnitTestLogHooks.cpp \
     mp/MpAudioBufTest.cpp \
+    mp/MpBridgeAlgAgcTest.cpp \
     mp/MpCodecsPerformanceTest.cpp \
     mp/MpCodecsQualityTest.cpp \
     mp/MpMediaTaskTest.cpp \
@@ -57,6 +58,7 @@ testsuite_SOURCES = \
     mp/MprToneDetectTest.cpp \
     mp/MprToneGenTest.cpp \
     mp/MpBufTest.cpp \
+    mp/MpVadEnergyAdaptiveTest.cpp \
     mp/MpOutputDriverTest.cpp \
     mp/MpOutputManagerTest.cpp \
     mp/MpMMTimerTest.cpp \

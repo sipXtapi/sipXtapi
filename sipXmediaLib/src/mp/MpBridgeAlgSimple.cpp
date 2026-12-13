@@ -72,15 +72,7 @@ UtlBoolean MpBridgeAlgSimple::doMix(MpBufPtr inBufs[], int inBufsSize,
                                     int samplesPerFrame)
 {
    // Initialize amplitudes if they haven't been initialized yet.
-   for (int i=0; i<inBufsSize; i++)
-   {
-      if (mpPrevAmplitudes[i] < 0 && inBufs[i].isValid())
-      {
-         MpAudioBufPtr pAudioBuf = inBufs[i];
-         MpAudioSample amplitude = pAudioBuf->getAmplitude();
-         mpPrevAmplitudes[i] = amplitude == 0 ? 1 : amplitude;
-      }
-   }
+   initAmplitudes(inBufs, inBufsSize);
 
 #ifdef DEBUG_AGC
    static int debugCounter = 0;
@@ -145,11 +137,9 @@ UtlBoolean MpBridgeAlgSimple::doMix(MpBufPtr inBufs[], int inBufsSize,
             }
 
             MpAudioSample prevAmplitude = mpPrevAmplitudes[inputNum];
-            MpAudioSample curAmplitude = pFrame->getAmplitude();
-            if (curAmplitude == 0)
-            {
-               curAmplitude = 1;
-            }
+            // Gate AGC make-up gain on speech type: silence / comfort noise
+            // use full scale (no boost); active speech uses measured amplitude.
+            MpAudioSample curAmplitude = agcAmplitude(pFrame);
 
             if (  pInputGains[inputNum] == MP_BRIDGE_GAIN_PASSTHROUGH
                && prevAmplitude == MpSpeechParams::MAX_AMPLITUDE
@@ -170,8 +160,8 @@ UtlBoolean MpBridgeAlgSimple::doMix(MpBufPtr inBufs[], int inBufsSize,
             else if (curAmplitude == prevAmplitude)
             {
                // Calculate gain taking into account input amplitude.
-               MpBridgeGain scaledGain = (MpBridgeGain)
-                  ((pInputGains[inputNum]*MAX_AMPLITUDE_ROUND)/curAmplitude);
+               MpBridgeGain scaledGain =
+                  agcScaledGain(pInputGains[inputNum], curAmplitude);
 
                MpDspUtils::addMul_I(pFrame->getSamplesPtr(),
                                     scaledGain,
@@ -191,10 +181,8 @@ UtlBoolean MpBridgeAlgSimple::doMix(MpBufPtr inBufs[], int inBufsSize,
             {
                // Calculate gain start and end taking into account previous
                // and current input amplitudes.
-               MpBridgeGain scaledGainStart = (MpBridgeGain)
-                  ((pInputGains[inputNum]*MAX_AMPLITUDE_ROUND)/prevAmplitude);
-               MpBridgeGain scaledGainEnd = (MpBridgeGain)
-                  ((pInputGains[inputNum]*MAX_AMPLITUDE_ROUND)/curAmplitude);
+               MpBridgeGain scaledGainStart = agcScaledGain(pInputGains[inputNum], prevAmplitude);
+               MpBridgeGain scaledGainEnd   = agcScaledGain(pInputGains[inputNum], curAmplitude);
 
                MpDspUtils::addMulLinear_I(pFrame->getSamplesPtr(),
                                           scaledGainStart,
@@ -246,7 +234,8 @@ UtlBoolean MpBridgeAlgSimple::doMix(MpBufPtr inBufs[], int inBufsSize,
    }
 #endif
 
-   // Save input amplitudes for later use.
+   // Save input amplitudes for later use, with the same VAD gating as the
+   // make-up gain so prevAmplitude stays consistent next frame.
    saveAmplitudes(inBufs, inBufsSize);
 
    return TRUE;

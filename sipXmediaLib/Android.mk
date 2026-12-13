@@ -145,6 +145,7 @@ LOCAL_SRC_FILES := \
     src/mp/MpTopologyGraph.cpp \
     src/mp/MpTypes.cpp \
     src/mp/MpVadBase.cpp \
+    src/mp/MpVadEnergyAdaptive.cpp \
     src/mp/MpVadSimple.cpp \
     src/mp/NetInTask.cpp \
     src/mp/StreamBufferDataSource.cpp \
@@ -454,6 +455,7 @@ notNeededSource := \
 
 LOCAL_SRC_FILES := \
     src/test/mp/MpAudioBufTest.cpp \
+    src/test/mp/MpBridgeAlgAgcTest.cpp \
     src/test/mp/MpBufTest.cpp \
     src/test/mp/MpCodecsPerformanceTest.cpp \
     src/test/mp/MpDspUtilsTest.cpp \
@@ -477,6 +479,7 @@ LOCAL_SRC_FILES := \
     src/test/mp/MprSplitterTest.cpp \
     src/test/mp/MprToSpkrTest.cpp \
     src/test/mp/MprToneGenTest.cpp \
+    src/test/mp/MpVadEnergyAdaptiveTest.cpp \
 
 
 LOCAL_CFLAGS += -DDISABLE_STREAM_PLAYER
@@ -724,6 +727,7 @@ LOCAL_MODULE := libsipxmediajnisandbox
 LOCAL_SRC_FILES := \
   ../sipXportLib/src/test/sipxportunit/unitJni.cpp \
     src/test/mp/MpAudioBufTest.cpp \
+    src/test/mp/MpBridgeAlgAgcTest.cpp \
     src/test/mp/MpBufTest.cpp \
     src/test/mp/MpCodecsPerformanceTest.cpp \
     src/test/mp/MpDspUtilsTest.cpp \
@@ -744,6 +748,7 @@ LOCAL_SRC_FILES := \
     src/test/mp/MprSplitterTest.cpp \
     src/test/mp/MprToSpkrTest.cpp \
     src/test/mp/MprToneGenTest.cpp \
+    src/test/mp/MpVadEnergyAdaptiveTest.cpp \
 
 Unit_tests_crash := \
     src/test/mp/MpMMTimerTest.cpp \

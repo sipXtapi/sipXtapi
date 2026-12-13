@@ -1,3 +1,5 @@
+//
+// Copyright (C) 2026 SIP Spectrum, Inc. All rights reserved.
 //  
 // Copyright (C) 2008-2017 SIPez LLC.  All rights reserved.
 //  
@@ -33,9 +35,25 @@
 
 //#define DISABLE_AGC_GAIN
 //#define TEST_PRINT_MIXING
+//#define ENABLE_AGC_GAIN_DEBUG
 
 // MACROS
 // STATIC VARIABLE INITIALIZATIONS
+
+static inline const char* speechTypeString(MpSpeechType type)
+{
+    switch (type)
+    {
+        case MP_SPEECH_UNKNOWN: return "UNKNOWN";
+        case MP_SPEECH_SILENT: return "SILENT";
+        case MP_SPEECH_COMFORT_NOISE: return "COMFORT_NOISE";
+        case MP_SPEECH_ACTIVE: return "ACTIVE";
+        case MP_SPEECH_MUTED: return "MUTED";
+        case MP_SPEECH_TONE: return "TONE";
+        default: return "INVALID";
+    }
+}
+
 
 /* //////////////////////////////// PUBLIC //////////////////////////////// */
 
@@ -537,7 +555,7 @@ UtlBoolean MpBridgeAlgLinear::doMix(MpBufPtr inBufs[], int inBufsSize,
 #if defined(DISABLE_AGC_GAIN)
              MpSpeechParams::MAX_AMPLITUDE;
 #else
-             pAudioBuf->getAmplitude();
+             agcAmplitude(pAudioBuf); // same speech-type gating as below
 #endif
 
          mpPrevAmplitudes[i] = amplitude == 0 ? 1 : amplitude;
@@ -680,7 +698,7 @@ UtlBoolean MpBridgeAlgLinear::doMix(MpBufPtr inBufs[], int inBufsSize,
 #if defined(DISABLE_AGC_GAIN)
                 MpSpeechParams::MAX_AMPLITUDE;
 #else
-                pInBuf->getAmplitude();
+                agcAmplitude(pInBuf); // gate make-up gain on speech type
 #endif
 
             if (curAmplitude == 0)
@@ -716,8 +734,24 @@ UtlBoolean MpBridgeAlgLinear::doMix(MpBufPtr inBufs[], int inBufsSize,
             else if (curAmplitude == prevAmplitude)
             {
                // Calculate gain taking into account input amplitude.
-               MpBridgeGain scaledGain = (MpBridgeGain)
-                  ((mExtendedInputs.getGain(extInput)*MAX_AMPLITUDE_ROUND)/curAmplitude);
+               MpBridgeGain scaledGain =
+                  agcScaledGain(mExtendedInputs.getGain(extInput), curAmplitude);
+
+#if defined(ENABLE_AGC_GAIN_DEBUG)
+               {
+                  static unsigned c = 0; if ((c++ % 50) == 0)
+                     OsSysLog::add(FAC_MP, PRI_DEBUG,
+                        "AGCDBG%s type=%s out=%d in=%d weight=%d curAmp=%d prevAmp=%d scaledGain=%d",
+#if defined(DISABLE_AGC_GAIN)
+                        " (AGCDISABLED)",
+#else
+                        "",
+#endif
+                        speechTypeString(pInBuf->getSpeechType()), extOutput, origInput,
+                        (int)mExtendedInputs.getGain(extInput),
+                        (int)curAmplitude, (int)prevAmplitude, (int)scaledGain);
+               }
+#endif
 
                MpDspUtils::mul(pInBuf->getSamplesPtr(),
                                scaledGain,
@@ -748,10 +782,24 @@ UtlBoolean MpBridgeAlgLinear::doMix(MpBufPtr inBufs[], int inBufsSize,
                // Calculate gain start and end taking into account previous
                // and current input amplitudes.
                MpBridgeGain origGain = mExtendedInputs.getGain(extInput);
-               MpBridgeGain scaledGainStart = (MpBridgeGain)
-                  ((origGain*MAX_AMPLITUDE_ROUND)/prevAmplitude);
-               MpBridgeGain scaledGainEnd = (MpBridgeGain)
-                  ((origGain*MAX_AMPLITUDE_ROUND)/curAmplitude);
+               MpBridgeGain scaledGainStart = agcScaledGain(origGain, prevAmplitude);
+               MpBridgeGain scaledGainEnd   = agcScaledGain(origGain, curAmplitude);
+
+#if defined(ENABLE_AGC_GAIN_DEBUG)
+               {
+                  static unsigned c = 0; if ((c++ % 50) == 0)
+                     OsSysLog::add(FAC_MP, PRI_DEBUG,
+                        "AGCDBG(ramp)%s type=%s out=%d in=%d weight=%d curAmp=%d prevAmp=%d gainStart=%d gainEnd=%d",
+#if defined(DISABLE_AGC_GAIN)
+                        " (AGCDISABLED)",
+#else
+                        "",
+#endif
+                        speechTypeString(pInBuf->getSpeechType()), extOutput, origInput, (int)origGain,
+                        (int)curAmplitude, (int)prevAmplitude,
+                        (int)scaledGainStart, (int)scaledGainEnd);
+               }
+#endif
 
                MpDspUtils::mulLinear(pInBuf->getSamplesPtr(),
                                      scaledGainStart,
@@ -800,6 +848,10 @@ UtlBoolean MpBridgeAlgLinear::doMix(MpBufPtr inBufs[], int inBufsSize,
        }
    }
 #else
+   // Save input amplitudes for next-frame ramping, using the same VAD gating
+   // as the make-up gain above so prevAmplitude and curAmplitude stay
+   // consistent (full scale for non-active audio). The speech<->silence
+   // transition is then handled by the smooth mulLinear ramp.
    saveAmplitudes(inBufs, inBufsSize);
 #endif
    return TRUE;

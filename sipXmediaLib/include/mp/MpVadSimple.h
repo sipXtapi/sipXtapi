@@ -84,7 +84,7 @@ protected:
 /* //////////////////////////// PRIVATE /////////////////////////////////// */
 private:
    int mLastFrameSize;
-   int mLastEnergy;
+   int64_t mLastEnergy; ///< 64-bit: a long, loud frame overflows an int sum.
    int mSamplesPerSecond;
 
    int mMinEnergy;
