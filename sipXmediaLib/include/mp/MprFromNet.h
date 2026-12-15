@@ -151,6 +151,9 @@ public:
    /// kind can no longer be inferred from which socket delivered it.
    /// pushPacket classifies by packet type instead.
    ///
+   /// When disabled, RTCP that arrives on the RTP socket is dropped.  Marked
+   /// packets with an RTP payload type of 64-95 look the same, so they are too.
+   ///
    /// The RTCP socket stays registered with NetInTask on purpose: RFC 5761
    /// section 5.1.1 requires an offerer that proposed rtcp-mux to keep
    /// receiving RTCP on the separate port until the answer settles the

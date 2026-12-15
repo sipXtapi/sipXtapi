@@ -181,11 +181,9 @@ CODEC_API int PLG_DECODE_V1(tones)(void* handle, const void* pCodedData,
 
    // An RFC4733 payload is one or more 4 byte event blocks - skip anything
    // else as malformed, rather than reading its first bytes as an event.
-   // Seen in the wild: a sender that SRTP-protects the first packet of each
-   // event twice, so after unprotecting it still carries an encrypted payload
-   // and a 10 byte auth tag (14 bytes).  Skipping it costs only the start
-   // packet: the event's next packet starts it (see getSignalingData), with
-   // the right key, and its last packet still gives the full duration.
+   // Skipping a start packet costs only that packet: the event's next packet
+   // starts it (see getSignalingData), with the right key, and its last packet
+   // still gives the full duration.
    if (cbCodedPacketSize < sizeof(struct AvtPacket) ||
        (cbCodedPacketSize % sizeof(struct AvtPacket)) != 0)
    {

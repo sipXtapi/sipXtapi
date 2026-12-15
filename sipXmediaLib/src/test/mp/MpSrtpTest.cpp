@@ -18,7 +18,8 @@
 #include "mp/MpSrtp.h"
 
 /**
- * Unittest for the SRTCP half of MpSrtp.
+ * Unittest for MpSrtp: mostly its SRTCP half, plus which packets a keyed
+ * session accepts as SRTP.
  *
  * SRTCP protection is what lets RTCP and SRTP be enabled at the same time.
  * The arrangement it depends on is asymmetric, and that asymmetry is the thing
@@ -51,6 +52,9 @@ class MpSrtpTest : public SIPX_UNIT_BASE_CLASS
     CPPUNIT_TEST(testSrtcpRejectsForeignKey);
 
     CPPUNIT_TEST(testMuxClassifiesProtectedTrafficToo);
+
+    CPPUNIT_TEST(testMarkerBitRtpIsUnprotected);
+    CPPUNIT_TEST(testKeyedSessionDropsInvalidPackets);
 
     CPPUNIT_TEST_SUITE_END();
 
@@ -526,6 +530,95 @@ public:
         CPPUNIT_ASSERT(senderRtcp.srtpProtectIfNeeded(rtcp, &rtcpSize, TRUE, BUF_SIZE));
         CPPUNIT_ASSERT_MESSAGE("protected RTCP not recognised as RTCP",
             MpSrtp::isRtcpPacket(rtcp, rtcpSize));
+    }
+
+    /* ============== Which packets count as SRTP ==================== */
+
+    // Regression test.  MpSrtp::isValidSrtp used to refuse every second byte of
+    // 192 and up, not just the RTCP range, which caught each dynamic payload
+    // type with the marker bit set.  Those packets were then passed on still
+    // encrypted, with their auth tag: the first packet of every RFC 4733 event
+    // reached the tones decoder as 14 bytes of noise.
+    void testMarkerBitRtpIsUnprotected()
+    {
+        const UtlString key = makeKey(0x2a);
+
+        MpSrtp sender;
+        MpSrtp receiver;
+        CPPUNIT_ASSERT(sender.setSrtpParams(
+            SdpMediaLine::CRYPTO_SUITE_TYPE_AES_CM_128_HMAC_SHA1_80, key, FALSE));
+        CPPUNIT_ASSERT(receiver.setSrtpParams(
+            SdpMediaLine::CRYPTO_SUITE_TYPE_AES_CM_128_HMAC_SHA1_80, key, TRUE));
+
+        // PCMU, then the dynamic range's two ends and its usual opus and
+        // telephone-event payload types.
+        static const int payloadTypes[] = { 0, 96, 111, 126, 127 };
+        uint16_t seq = 500;
+
+        for (size_t i = 0; i < sizeof(payloadTypes) / sizeof(payloadTypes[0]); i++)
+        {
+            for (int marker = 0; marker <= 1; marker++)
+            {
+                unsigned char packet[BUF_SIZE], original[BUF_SIZE];
+                int len = buildRtpPacket(packet, 0x1fcd53e2, seq++);
+                packet[1] = (unsigned char)((marker << 7) | payloadTypes[i]);
+                memcpy(original, packet, len);
+
+                int size = len;
+                CPPUNIT_ASSERT(sender.srtpProtectIfNeeded(packet, &size, FALSE, BUF_SIZE));
+                CPPUNIT_ASSERT_EQUAL(len + 10, size);
+
+                CPPUNIT_ASSERT_MESSAGE("RTP refused as not being SRTP",
+                                       MpSrtp::isValidSrtp(packet, (size_t)size));
+                CPPUNIT_ASSERT(receiver.srtpUnprotectIfNeeded(packet, &size, FALSE));
+                CPPUNIT_ASSERT_EQUAL_MESSAGE("the auth tag was left on the packet",
+                                             len, size);
+                CPPUNIT_ASSERT_MESSAGE("RTP did not round trip",
+                                       memcmp(original, packet, len) == 0);
+            }
+        }
+    }
+
+    // On a keyed session, a packet that can't be SRTP or SRTCP must be dropped.
+    // It used to be passed on as if it had been unprotected, which let an
+    // unauthenticated packet through to the RTP parser.
+    void testKeyedSessionDropsInvalidPackets()
+    {
+        MpSrtp receiver;
+        CPPUNIT_ASSERT(receiver.setSrtpParams(
+            SdpMediaLine::CRYPTO_SUITE_TYPE_AES_CM_128_HMAC_SHA1_80,
+            makeKey(0x3b), TRUE));
+
+        unsigned char packet[BUF_SIZE];
+
+        // Plain RTP with the marker bit set: valid looking, but not protected.
+        int size = buildRtpPacket(packet, 0x1fcd53e2, 1);
+        packet[1] = 0x80 | 126;
+        CPPUNIT_ASSERT_MESSAGE("plain RTP was accepted",
+            !receiver.srtpUnprotectIfNeeded(packet, &size, FALSE));
+
+        // Too short to carry any auth tag.
+        buildRtpPacket(packet, 0x1fcd53e2, 2);
+        size = 12;
+        CPPUNIT_ASSERT_MESSAGE("a bare RTP header was accepted",
+            !receiver.srtpUnprotectIfNeeded(packet, &size, FALSE));
+
+        // The whole RTCP packet type range, and only that, is not RTP.
+        size = buildRtpPacket(packet, 0x1fcd53e2, 3);
+        for (int byte1 = 0; byte1 <= 255; byte1++)
+        {
+            packet[1] = (unsigned char)byte1;
+            CPPUNIT_ASSERT_EQUAL(!(byte1 >= 192 && byte1 <= 223),
+                                 MpSrtp::isValidSrtp(packet, (size_t)size));
+        }
+        packet[1] = 200;
+        CPPUNIT_ASSERT_MESSAGE("RTCP was accepted as RTP",
+            !receiver.srtpUnprotectIfNeeded(packet, &size, FALSE));
+
+        // Plain RTCP, too short to be SRTCP.
+        size = buildReceiverReport(packet, 0x1fcd53e2);
+        CPPUNIT_ASSERT_MESSAGE("plain RTCP was accepted",
+            !receiver.srtpUnprotectIfNeeded(packet, &size, TRUE));
     }
 };
 

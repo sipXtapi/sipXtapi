@@ -30,7 +30,8 @@ using namespace CpRtcpTestSupport;
  *   - send:    reports leave on the RTP port when multiplexing is enabled,
  *              and on the RTCP port when it is not.
  *   - receive: RTCP arriving on the muxed RTP port is recognised as RTCP,
- *              and RTP arriving there is not.
+ *              and RTP arriving there is not. Without multiplexing, RTCP
+ *              arriving on the RTP port is dropped.
  *
  * The peer is a plain UDP socket rather than a second media interface, so the
  * test controls exactly which bytes reach the port and when.
@@ -43,6 +44,7 @@ class CpRtcpMuxTest : public SIPX_UNIT_BASE_CLASS
    CPPUNIT_TEST(testMuxedRtcpArrivesOnRtpPort);
    CPPUNIT_TEST(testMuxedRtcpIsReceivedOnRtpPort);
    CPPUNIT_TEST(testMuxedRtpIsNotCountedAsRtcp);
+   CPPUNIT_TEST(testUnmuxedRtcpOnRtpPortIsDropped);
 
    CPPUNIT_TEST_SUITE_END();
 
@@ -182,18 +184,22 @@ public:
       return captured;
    }
 
-   /// Stand up a muxed endpoint that is RECEIVING, and hand back its
-   /// connection. Everything should be sent to CP_RTCP_TEST_ENDPOINT_PORT.
-   void buildReceivingMuxedEndpoint(const UtlString& localAddress,
-                                    CpTopologyGraphInterface*& outTi,
-                                    int& outConnId,
-                                    int& outNumCodecs,
-                                    SdpCodec**& outCodecs)
+   /// Stand up an endpoint that is RECEIVING, and hand back its connection.
+   /// Everything should be sent to CP_RTCP_TEST_ENDPOINT_PORT.
+   void buildReceivingEndpoint(const UtlString& localAddress,
+                               UtlBoolean rtcpMux,
+                               CpTopologyGraphInterface*& outTi,
+                               int& outConnId,
+                               int& outNumCodecs,
+                               SdpCodec**& outCodecs)
    {
       buildEndpoint(CP_RTCP_TEST_ENDPOINT_PORT, localAddress, outTi, outConnId);
 
-      CPPUNIT_ASSERT_EQUAL(OS_SUCCESS,
-         outTi->setRtcpMux(outConnId, CpMediaInterface::AUDIO_STREAM, TRUE));
+      if (rtcpMux)
+      {
+         CPPUNIT_ASSERT_EQUAL(OS_SUCCESS,
+            outTi->setRtcpMux(outConnId, CpMediaInterface::AUDIO_STREAM, TRUE));
+      }
 
       SdpCodecList      codecList;
       UtlString         capAddr;
@@ -278,7 +284,8 @@ public:
       CpTopologyGraphInterface* ti;
       int connId, numCodecs;
       SdpCodec** codecs;
-      buildReceivingMuxedEndpoint(localAddress, ti, connId, numCodecs, codecs);
+      buildReceivingEndpoint(localAddress, TRUE /* rtcpMux */,
+                             ti, connId, numCodecs, codecs);
 
       int rtpBefore = 0, rtcpBefore = 0;
       CPPUNIT_ASSERT_EQUAL(OS_SUCCESS,
@@ -324,7 +331,8 @@ public:
       CpTopologyGraphInterface* ti;
       int connId, numCodecs;
       SdpCodec** codecs;
-      buildReceivingMuxedEndpoint(localAddress, ti, connId, numCodecs, codecs);
+      buildReceivingEndpoint(localAddress, TRUE /* rtcpMux */,
+                             ti, connId, numCodecs, codecs);
 
       int rtpBefore = 0, rtcpBefore = 0;
       CPPUNIT_ASSERT_EQUAL(OS_SUCCESS,
@@ -355,6 +363,70 @@ public:
                                    rtcpBefore, rtcpAfter);
       CPPUNIT_ASSERT_MESSAGE("RTP on the muxed port was not received at all",
                              rtpAfter > rtpBefore);
+
+      ti->deleteConnection(connId);
+      ti->release();
+      for (int i = 0; i < numCodecs; i++) delete codecs[i];
+      delete[] codecs;
+   }
+
+   /* ============== RTCP on the RTP port without rtcp-mux ============ */
+
+   // A peer that sends RTCP to the RTP port without negotiating rtcp-mux must
+   // have it dropped. It used to be read as RTP, with report bytes for an SSRC.
+   //
+   // The RTP sent afterwards shows the port still works, and bounds the RTP
+   // count: any more than that and the reports were counted as RTP.
+   void testUnmuxedRtcpOnRtpPortIsDropped()
+   {
+      static const int NUM_RTP_PACKETS = 5;
+
+      UtlString localAddress("127.0.0.1");
+      OsSocket::getHostIp(&localAddress);
+
+      CpTopologyGraphInterface* ti;
+      int connId, numCodecs;
+      SdpCodec** codecs;
+      buildReceivingEndpoint(localAddress, FALSE /* rtcpMux */,
+                             ti, connId, numCodecs, codecs);
+
+      int rtpBefore = 0, rtcpBefore = 0;
+      CPPUNIT_ASSERT_EQUAL(OS_SUCCESS,
+         ti->getRtpPacketCounts(connId, CpMediaInterface::AUDIO_STREAM,
+                                rtpBefore, rtcpBefore));
+
+      OsDatagramSocket peer(CP_RTCP_TEST_ENDPOINT_PORT, localAddress.data(),
+                            CP_RTCP_TEST_RTP_SINK_PORT, localAddress.data());
+      CPPUNIT_ASSERT_MESSAGE("could not bind peer socket", peer.isOk());
+
+      for (int i = 0; i < NUM_RTP_PACKETS; i++)
+      {
+         unsigned char report[64];
+         int reportLen = buildSenderReport(report, 0x51ee7a11);
+         CPPUNIT_ASSERT_EQUAL(reportLen, peer.write((const char*)report, reportLen));
+         OsTask::delay(20);
+
+         unsigned char rtp[64];
+         int rtpLen = buildRtpPacket(rtp, 0x51ee7a11, (uint16_t)(700 + i));
+         CPPUNIT_ASSERT_EQUAL(rtpLen, peer.write((const char*)rtp, rtpLen));
+         OsTask::delay(20);
+      }
+
+      // Give the receive path time to have got it wrong.
+      OsTask::delay(500);
+
+      int rtpAfter = 0, rtcpAfter = 0;
+      CPPUNIT_ASSERT_EQUAL(OS_SUCCESS,
+         ti->getRtpPacketCounts(connId, CpMediaInterface::AUDIO_STREAM,
+                                rtpAfter, rtcpAfter));
+
+      CPPUNIT_ASSERT_EQUAL_MESSAGE("RTCP on the RTP port was accepted as RTCP "
+                                   "without rtcp-mux",
+                                   rtcpBefore, rtcpAfter);
+      CPPUNIT_ASSERT_MESSAGE("RTP was not received at all",
+                             rtpAfter > rtpBefore);
+      CPPUNIT_ASSERT_MESSAGE("RTCP on the RTP port was counted as RTP",
+                             rtpAfter - rtpBefore <= NUM_RTP_PACKETS);
 
       ti->deleteConnection(connId);
       ti->release();

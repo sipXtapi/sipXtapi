@@ -397,6 +397,24 @@ OsStatus MprFromNet::pushPacket(const MpUdpBufPtr &udpBuf, bool isRtcp)
                                        (size_t)packetSize) ? true : false;
       }
    }
+   // Without rtcp-mux, RTCP has no business on the RTP socket, but some peers
+   // send it there anyway.  Drop it, whether or not the session is keyed: read
+   // as RTP, its SSRC would be arbitrary report bytes, and the RTP dispatcher
+   // could lock onto that and discard the real stream's packets for a while.
+   // It isn't handled as RTCP either, since the peer never agreed to the payload
+   // type restrictions that make telling the two apart reliable.
+   //
+   // Debug rather than warning: a peer that does this does it for the whole call
+   // (eg: NetSapiens SIPREC, which forwards a WebRTC phone's RTCP this way).
+   else if (!mRtcpMux && !isRtcp &&
+            MpSrtp::isRtcpPacket((const uint8_t*)packetData, (size_t)packetSize))
+   {
+      OsSysLog::add(FAC_MP, PRI_DEBUG,
+         "MprFromNet::pushPacket: RTCP packet (type=%d) of size %d on the RTP "
+         "transport without rtcp-mux, dropping",
+         (int)(unsigned char)packetData[1], packetSize);
+      return OS_SUCCESS;
+   }
 
    // Pick the DTLS engine and the unprotect context belonging to the socket
    // this packet arrived on, and never cross them.  Both are per transport:

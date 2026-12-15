@@ -538,7 +538,7 @@ UtlBoolean MpSrtp::setSrtpParams(SdpMediaLine::SdpCryptoSuiteType cryptoSuite, c
 //    - 12 bytes: Fixed RTP Header
 //    -  4 bytes: Authentication Tag (Truncated HMAC-SHA1-32)
 // 2. Version must be 2 (0x80 mask)
-// 3. Payload Type (PT) must be between 0 and 127
+// 3. Byte 1 must not be in the RTCP packet type range (192-223)
 bool MpSrtp::isValidSrtp(const uint8_t* buf, size_t len)
 {
    if (len < 16) return false;
@@ -547,11 +547,11 @@ bool MpSrtp::isValidSrtp(const uint8_t* buf, size_t len)
    // We mask with 0xC0 (1100 0000) to isolate the version.
    if ((buf[0] & 0xC0) != 0x80) return false;
 
-   // Byte 1: PT (bits 1-7). 
-   // For RTP, the most significant bit (Marker) can be 0 or 1.
-   // The PT itself must be < 128. This is always true for an 8-bit field,
-   // but in RTCP-mux scenarios, we check that it's NOT in the RTCP range (192-223).
-   return (buf[1] < 192); // Basic demux logic: if it's not RTCP range, it's RTP
+   // Byte 1: the marker bit (most significant bit) followed by the 7 bit PT.
+   // Only the RTCP range (192-223) is refused.  Values of 224 and up are RTP: a
+   // dynamic payload type (96-127) with the marker bit set, eg: the first packet
+   // of an RFC 4733 telephone-event, or of a talkspurt.
+   return (buf[1] < 192 || buf[1] > 223);
 }
 
 // Fast-path validation for Inbound SRTCP (Control)
@@ -636,9 +636,13 @@ UtlBoolean MpSrtp::srtpUnprotectIfNeeded(const uint8_t* data, int* size, UtlBool
    {
       if (!isValidSrtp(data, *size))
       {
-         // Failed basic SRTP validation - likely not an SRTP packet.
-         // Avoid srtp_err_status_bad_param error in srtp_unprotect
-         return TRUE;
+         // Failed basic SRTP validation - not an SRTP packet.  Drop it: this
+         // session is keyed, so anything passed on from here without being
+         // unprotected would reach the RTP parser unauthenticated.
+         OsSysLog::add(FAC_MP, PRI_WARNING,
+            "MpSrtp::srtpUnprotectIfNeeded: not a valid SRTP packet, dropping (size=%d)",
+            *size);
+         return FALSE;
       }
       // isValidSrtp() guarantees at least a full 12 byte RTP header.
       ssrc = readUint32(data + 8);
@@ -651,9 +655,12 @@ UtlBoolean MpSrtp::srtpUnprotectIfNeeded(const uint8_t* data, int* size, UtlBool
    {
       if (!isValidSrtcp(data, *size))
       {
-         // Failed basic SRTCP validation - likely not an SRTCP packet.
-         // Avoid srtp_err_status_bad_param error in srtp_unprotect_rtcp
-         return TRUE;
+         // Failed basic SRTCP validation - not an SRTCP packet.  Dropped for
+         // the same reason as an invalid SRTP packet above.
+         OsSysLog::add(FAC_MP, PRI_WARNING,
+            "MpSrtp::srtpUnprotectIfNeeded: not a valid SRTCP packet, dropping (size=%d)",
+            *size);
+         return FALSE;
       }
       // isValidSrtcp() guarantees at least a full 8 byte RTCP header.
       ssrc = readUint32(data + 4);

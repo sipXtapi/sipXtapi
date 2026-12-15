@@ -146,6 +146,9 @@ public:
 
    // Note: The passed in buffer is modified in place to contain the unprotected data.
    //       The returned size will always be <= the passed in size.
+   // Returns FALSE if the packet must be dropped: on a keyed session, that is any packet
+   // that isn't valid SRTP/SRTCP or doesn't authenticate.  An unkeyed session passes
+   // every packet through untouched and returns TRUE.
    // Warning: This method assumes that you called setSrtpParams with forUnprotect = TRUE
    UtlBoolean srtpUnprotectIfNeeded(const uint8_t* data, int* size, UtlBoolean rtcp);
 
@@ -174,7 +177,8 @@ public:
    //    - 12 bytes: Fixed RTP Header
    //    -  4 bytes: Authentication Tag (Truncated HMAC-SHA1-32)
    // 2. Version must be 2 (0x80 mask)
-   // 3. Payload Type (PT) must be between 0 and 127
+   // 3. Byte 1 (marker bit and Payload Type) must not be in the RTCP packet type
+   //    range (192-223)
    static bool isValidSrtp(const uint8_t* buf, size_t len);
 
    // Fast-path validation for Inbound SRTCP (Control)
